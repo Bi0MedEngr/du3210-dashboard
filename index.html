@@ -5,6 +5,9 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>DU3210 Dashboard Preview</title>
 <style>
+  /* match the device: the Worker embeds DejaVu Sans, so the preview uses it too */
+  @font-face { font-family: "DejaVu Sans"; font-weight: 400; src: url("./fonts/DejaVuSans.ttf") format("truetype"); }
+  @font-face { font-family: "DejaVu Sans"; font-weight: 700; src: url("./fonts/DejaVuSans-Bold.ttf") format("truetype"); }
   :root { color-scheme: dark; }
   html, body { margin: 0; height: 100%; background: #05080f; }
   body { display: grid; place-items: center; overflow: hidden; }
