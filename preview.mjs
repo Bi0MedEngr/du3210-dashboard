@@ -1,10 +1,11 @@
 import { renderSVG, PAGES } from "./dashboard.mjs";
-import { resolveConfig, loadDashboardData, radarUrl } from "./data.mjs";
+import { resolveConfig, loadDashboardData, radarUrl, SAMPLE_CLAUDE } from "./data.mjs";
 import { writeFileSync } from "node:fs";
 
 const cfg = resolveConfig("");
 const data = await loadDashboardData(new Date(), cfg);
 if (data._error) console.error("live fetch failed, using sample:", data._error);
+data.claude ??= SAMPLE_CLAUDE;
 
 try {
   const r = await fetch(radarUrl(cfg.radar));

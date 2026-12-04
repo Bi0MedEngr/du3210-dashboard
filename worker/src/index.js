@@ -66,7 +66,7 @@ export default {
       } catch { /* leave null -> placeholder */ }
     }
 
-    data.claude = page === "claude" && keyOk(url, env) ? await claudeUsage(env, cfg) : null;
+    data.claude = keyOk(url, env) ? await claudeUsage(env, cfg) : null;
 
     const svg = renderSVG(data, { page });
     await ensureWasm();
@@ -78,7 +78,7 @@ export default {
     return new Response(png, {
       headers: {
         "content-type": "image/png",
-        "cache-control": page === "claude" ? "no-store" : "public, max-age=60",
+        "cache-control": "no-store",
         "access-control-allow-origin": "*",
       },
     });

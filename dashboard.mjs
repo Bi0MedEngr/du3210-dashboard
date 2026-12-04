@@ -219,7 +219,21 @@ export const PAGES = [
   { id: "claude", label: "Claude", nav: "claude", render: pageClaude, header: (d) => ({ left: "CLAUDE CODE USAGE", right: d.claude && !d.claude.sample ? `updated ${ago(d.claude.age)}` : "" }) },
 ];
 
-function rail(active) {
+// Compact 5h/7d usage rings for the top of the rail, shown on every page.
+function miniGauge(c, cy) {
+  const one = (w, cx, tag) => {
+    const r = 21, sw = 6, len = 2 * Math.PI * r;
+    if (!w) return `<circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="${C.cardEdge}" stroke-width="${sw}"/>`;
+    const col = c.age > STALE_S ? C.faint : level(w.pct), p = Math.max(0, Math.min(100, w.pct)) / 100;
+    return `<circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="${col}" stroke-opacity="0.22" stroke-width="${sw}"/>
+      ${p > 0 ? `<circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="${col}" stroke-width="${sw}" stroke-linecap="round" stroke-dasharray="${(len * p).toFixed(1)} ${len.toFixed(1)}" transform="rotate(-90 ${cx} ${cy})"/>` : ""}
+      <text x="${cx}" y="${cy + 2}" text-anchor="middle" font-size="15" font-weight="700" fill="${C.ink}">${Math.round(w.pct)}</text>
+      <text x="${cx}" y="${cy + 14}" text-anchor="middle" font-size="9" font-weight="700" fill="${C.faint}">${tag}</text>`;
+  };
+  return `<g data-page="claude" style="cursor:pointer">${one(c.five, RAIL_W / 2 - 32, "5H")}${one(c.week, RAIL_W / 2 + 32, "7D")}</g>`;
+}
+
+function rail(active, claude) {
   const top = PAGES.length > 4 ? 76 : 96;
   const slotH = Math.min(128, Math.floor((H - top - 8) / PAGES.length));
   const iconS = Math.min(60, slotH - 52);
@@ -236,7 +250,7 @@ function rail(active) {
   return `<g>
     ${rrect(0, 0, RAIL_W, H, 0, `fill="${C.rail}"`)}
     <line x1="${RAIL_W}" y1="0" x2="${RAIL_W}" y2="${H}" stroke="${C.cardEdge}" stroke-width="2"/>
-    <circle cx="${RAIL_W / 2}" cy="${top / 2}" r="7" fill="${C.accent}"/>
+    ${claude ? miniGauge(claude, top / 2) : `<circle cx="${RAIL_W / 2}" cy="${top / 2}" r="7" fill="${C.accent}"/>`}
     ${items}</g>`;
 }
 
@@ -251,6 +265,6 @@ export function renderSVG(d, opts = {}) {
   <text x="${a.x + 44}" y="58" font-size="25" font-weight="700" fill="${C.sub}" letter-spacing="2">${esc(hdr.left)}</text>
   <text x="${W - 44}" y="58" text-anchor="end" font-size="21" fill="${C.faint}">${esc(hdr.right)}</text>
   ${page.render(d, a)}
-  ${rail(active)}
+  ${rail(active, d.claude)}
 </svg>`;
 }
