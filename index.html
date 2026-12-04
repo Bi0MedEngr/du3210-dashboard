@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>DU3210 Dashboard Preview</title>
+<style>
+  :root { color-scheme: dark; }
+  html, body { margin: 0; height: 100%; background: #05080f; }
+  body { display: grid; place-items: center; overflow: hidden; }
+  /* mirror panel is 1600x600 (8:3); letterbox to fit the viewport */
+  #stage {
+    width: min(100vw, calc(100vh * 8 / 3));
+    height: min(100vh, calc(100vw * 3 / 8));
+    aspect-ratio: 1600 / 600;
+    box-shadow: 0 0 60px rgba(0,0,0,.6);
+  }
+  #badge {
+    position: fixed; left: 12px; bottom: 10px; display: none;
+    font: 13px/1 system-ui, sans-serif; color: #ffb24a;
+    background: rgba(0,0,0,.5); padding: 6px 10px; border-radius: 8px;
+  }
+</style>
+</head>
+<body>
+  <div id="stage"></div>
+  <div id="badge"></div>
+  <script type="module" src="./app.mjs"></script>
+</body>
+</html>
