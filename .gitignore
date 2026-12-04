@@ -1,4 +1,7 @@
 node_modules/
+.wrangler/
+preview-*.svg
+preview-*.png
 preview.svg
 preview.png
 .DS_Store

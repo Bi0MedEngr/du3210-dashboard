@@ -1,0 +1,11 @@
+{
+  "name": "du3210-dashboard",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "preview": "node preview.mjs"
+  },
+  "devDependencies": {
+    "@resvg/resvg-js": "^2.6.2"
+  }
+}

@@ -1,4 +1,4 @@
-export const DEFAULTS = { lat: 29.7858, lon: -95.8245, place: "Katy, TX", tz: "America/Chicago" };
+export const DEFAULTS = { lat: 29.7858, lon: -95.8245, place: "Katy, TX", tz: "America/Chicago", radar: "KHGX" };
 
 export function resolveConfig(search = "") {
   const q = new URLSearchParams(search);
@@ -7,8 +7,11 @@ export function resolveConfig(search = "") {
     lon: parseFloat(q.get("lon")) || DEFAULTS.lon,
     place: q.get("place") || DEFAULTS.place,
     tz: q.get("tz") || DEFAULTS.tz,
+    radar: q.get("radar") || DEFAULTS.radar,
   };
 }
+
+export const radarUrl = (station) => `https://radar.weather.gov/ridge/standard/${station}_0.gif`;
 
 export function clock(now, tz) {
   const p = new Intl.DateTimeFormat("en-US", { timeZone: tz, hour: "numeric", minute: "2-digit", hour12: true }).formatToParts(now);
@@ -16,24 +19,63 @@ export function clock(now, tz) {
   const mm = p.find((x) => x.type === "minute").value;
   const ampm = p.find((x) => x.type === "dayPeriod").value;
   const dateLine = new Intl.DateTimeFormat("en-US", { timeZone: tz, weekday: "long", month: "long", day: "numeric" }).format(now);
-  const updated = new Intl.DateTimeFormat("en-US", { timeZone: tz, hour: "numeric", minute: "2-digit", hour12: true }).format(now);
-  return { hhmm: `${hh}:${mm}`, ampm, dateLine, updated };
+  return { hhmm: `${hh}:${mm}`, ampm, dateLine, updated: `${hh}:${mm} ${ampm}` };
+}
+
+function hourKey(now, tz) {
+  const p = new Intl.DateTimeFormat("en-CA", { timeZone: tz, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", hour12: false }).formatToParts(now);
+  const g = (t) => p.find((x) => x.type === t).value;
+  return `${g("year")}-${g("month")}-${g("day")}T${g("hour") === "24" ? "00" : g("hour")}:00`;
+}
+
+function hourLabel(iso) {
+  const h = parseInt(iso.slice(11, 13), 10);
+  const ampm = h < 12 ? "AM" : "PM";
+  const h12 = h % 12 === 0 ? 12 : h % 12;
+  return `${h12} ${ampm}`;
+}
+
+function hm12(iso) {
+  const h = parseInt(iso.slice(11, 13), 10), m = iso.slice(14, 16);
+  const ampm = h < 12 ? "AM" : "PM";
+  const h12 = h % 12 === 0 ? 12 : h % 12;
+  return `${h12}:${m} ${ampm}`;
 }
 
 export async function getWeather(cfg, fetchImpl = fetch) {
   const u = `https://api.open-meteo.com/v1/forecast?latitude=${cfg.lat}&longitude=${cfg.lon}` +
     `&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m` +
-    `&daily=weather_code,temperature_2m_max,temperature_2m_min&temperature_unit=fahrenheit` +
-    `&wind_speed_unit=mph&timezone=${encodeURIComponent(cfg.tz)}&forecast_days=6`;
+    `&hourly=temperature_2m,weather_code,precipitation_probability` +
+    `&daily=weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset` +
+    `&temperature_unit=fahrenheit&wind_speed_unit=mph&timezone=${encodeURIComponent(cfg.tz)}&forecast_days=6`;
   const r = await fetchImpl(u);
   if (!r.ok) throw new Error(`open-meteo ${r.status}`);
   return r.json();
 }
 
 export function buildData(now, wx, cfg) {
-  const c = wx.current, dy = wx.daily;
+  const c = wx.current, dy = wx.daily, hr = wx.hourly;
   const dow = (iso) => new Intl.DateTimeFormat("en-US", { timeZone: cfg.tz, weekday: "short" }).format(new Date(iso + "T12:00:00"));
   const t = clock(now, cfg.tz);
+
+  let hi = hr && hr.time ? hr.time.findIndex((iso) => iso >= hourKey(now, cfg.tz)) : -1;
+  if (hi < 0) hi = 0;
+  const hours = hr && hr.time
+    ? hr.time.slice(hi, hi + 12).map((iso, i) => ({
+        label: i === 0 ? "Now" : hourLabel(iso),
+        temp: Math.round(hr.temperature_2m[hi + i]),
+        code: hr.weather_code[hi + i],
+        pop: hr.precipitation_probability ? hr.precipitation_probability[hi + i] : 0,
+      }))
+    : [];
+
+  let dayLen = "";
+  if (dy.sunrise && dy.sunset) {
+    const a = new Date(dy.sunrise[0]), b = new Date(dy.sunset[0]);
+    const mins = Math.round((b - a) / 60000);
+    dayLen = `${Math.floor(mins / 60)}h ${mins % 60}m`;
+  }
+
   return {
     place: cfg.place, updated: t.updated, time: t,
     current: {
@@ -42,14 +84,25 @@ export function buildData(now, wx, cfg) {
       wind: Math.round(c.wind_speed_10m), hi: Math.round(dy.temperature_2m_max[0]), lo: Math.round(dy.temperature_2m_min[0]),
     },
     days: dy.time.map((iso, i) => ({ dow: i === 0 ? "Today" : dow(iso), code: dy.weather_code[i], hi: Math.round(dy.temperature_2m_max[i]), lo: Math.round(dy.temperature_2m_min[i]) })),
+    hours,
+    sun: dy.sunrise ? { rise: hm12(dy.sunrise[0]), set: hm12(dy.sunset[0]), dayLen } : null,
+    radarStation: cfg.radar,
+    radarHref: radarUrl(cfg.radar),
   };
 }
 
-export const SAMPLE = (now, cfg) => ({
-  place: cfg.place, updated: clock(now, cfg.tz).updated, time: clock(now, cfg.tz),
-  current: { temp: 64, code: 2, feels: 61, hum: 78, wind: 8, hi: 69, lo: 52 },
-  days: ["Today", "Fri", "Sat", "Sun", "Mon", "Tue"].map((dow, i) => ({ dow, code: [2, 3, 61, 80, 0, 1][i], hi: [69, 66, 58, 55, 60, 63][i], lo: [52, 49, 44, 42, 45, 48][i] })),
-});
+export function SAMPLE(now, cfg) {
+  const t = clock(now, cfg.tz);
+  return {
+    place: cfg.place, updated: t.updated, time: t,
+    current: { temp: 64, code: 2, feels: 61, hum: 78, wind: 8, hi: 69, lo: 52 },
+    days: ["Today", "Fri", "Sat", "Sun", "Mon", "Tue"].map((dow, i) => ({ dow, code: [2, 3, 61, 80, 0, 1][i], hi: [69, 66, 58, 55, 60, 63][i], lo: [52, 49, 44, 42, 45, 48][i] })),
+    hours: Array.from({ length: 12 }, (_, i) => ({ label: i === 0 ? "Now" : `${((new Date(now).getHours() + i) % 12) || 12} ${((new Date(now).getHours() + i) % 24) < 12 ? "AM" : "PM"}`, temp: 64 - Math.round(Math.sin(i / 3) * 6), code: [2, 2, 3, 61, 61, 3, 2, 1, 0, 0, 1, 2][i], pop: [10, 10, 20, 60, 70, 40, 20, 10, 0, 0, 0, 10][i] })),
+    sun: { rise: "6:58 AM", set: "5:24 PM", dayLen: "10h 26m" },
+    radarStation: cfg.radar,
+    radarHref: radarUrl(cfg.radar),
+  };
+}
 
 export async function loadDashboardData(now, cfg, fetchImpl = fetch) {
   try {

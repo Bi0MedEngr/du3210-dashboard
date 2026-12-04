@@ -1,16 +1,13 @@
-// Shared 1600x600 widescreen dashboard renderer.
-// renderSVG(data) -> SVG string. Reused by the local preview and the Worker.
-// Pure string templating: no DOM, runs in Node and in a Cloudflare Worker.
-
 export const W = 1600, H = 600;
+export const RAIL_W = 200;
+export const FONT = "'DejaVu Sans', Helvetica, Arial, sans-serif";
 
 const C = {
-  bg0: "#0b1120", bg1: "#111c32", card: "#16233f", cardEdge: "#223150",
+  bg0: "#0b1120", bg1: "#111c32", rail: "#0e1830", card: "#16233f", cardEdge: "#223150",
   ink: "#f2f6ff", sub: "#8aa0c6", faint: "#5a6f95",
-  accent: "#4aa8ff", warm: "#ffb24a", cool: "#6fe3c4", hot: "#ff6b6b",
+  accent: "#4aa8ff", accentDim: "#1d3a63", warm: "#ffb24a", cool: "#6fe3c4",
 };
 
-// Open-Meteo WMO weather codes -> label + icon key
 export function wmo(code) {
   const m = {
     0: ["Clear", "sun"], 1: ["Mostly clear", "sun"], 2: ["Partly cloudy", "pcloud"],
@@ -27,21 +24,19 @@ export function wmo(code) {
 }
 
 const esc = (s) => String(s).replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
+const rrect = (x, y, w, h, r, attrs) => `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="${r}" ry="${r}" ${attrs}/>`;
 
-// --- weather icons: compact, drawn at a 0..100 box, translated/scaled by caller ---
-function icon(key, x, y, s, color) {
+function icon(key, x, y, s, warm = C.warm) {
   const g = (inner) => `<g transform="translate(${x} ${y}) scale(${s / 100})">${inner}</g>`;
-  const sun = `<circle cx="50" cy="50" r="22" fill="${C.warm}"/>${
+  const sun = `<circle cx="50" cy="50" r="22" fill="${warm}"/>${
     Array.from({ length: 8 }, (_, i) => {
-      const a = (i * Math.PI) / 4; const x1 = 50 + Math.cos(a) * 30, y1 = 50 + Math.sin(a) * 30;
-      const x2 = 50 + Math.cos(a) * 40, y2 = 50 + Math.sin(a) * 40;
-      return `<line x1="${x1.toFixed(1)}" y1="${y1.toFixed(1)}" x2="${x2.toFixed(1)}" y2="${y2.toFixed(1)}" stroke="${C.warm}" stroke-width="6" stroke-linecap="round"/>`;
+      const a = (i * Math.PI) / 4;
+      const x1 = 50 + Math.cos(a) * 30, y1 = 50 + Math.sin(a) * 30, x2 = 50 + Math.cos(a) * 40, y2 = 50 + Math.sin(a) * 40;
+      return `<line x1="${x1.toFixed(1)}" y1="${y1.toFixed(1)}" x2="${x2.toFixed(1)}" y2="${y2.toFixed(1)}" stroke="${warm}" stroke-width="6" stroke-linecap="round"/>`;
     }).join("")}`;
   const cloud = (col = "#cdd9ef") => `<path d="M28 68 a18 18 0 0 1 2 -35 a24 24 0 0 1 45 -3 a16 16 0 0 1 1 38 Z" fill="${col}"/>`;
-  const drops = (col, n = 3) => Array.from({ length: n }, (_, i) =>
-    `<line x1="${34 + i * 16}" y1="72" x2="${30 + i * 16}" y2="88" stroke="${col}" stroke-width="5" stroke-linecap="round"/>`).join("");
-  const flakes = (col) => Array.from({ length: 3 }, (_, i) =>
-    `<circle cx="${34 + i * 16}" cy="80" r="4" fill="${col}"/>`).join("");
+  const drops = (col, n) => Array.from({ length: n }, (_, i) => `<line x1="${34 + i * 16}" y1="72" x2="${30 + i * 16}" y2="88" stroke="${col}" stroke-width="5" stroke-linecap="round"/>`).join("");
+  const flakes = (col) => Array.from({ length: 3 }, (_, i) => `<circle cx="${34 + i * 16}" cy="80" r="4" fill="${col}"/>`).join("");
   switch (key) {
     case "sun": return g(sun);
     case "pcloud": return g(`<g transform="translate(-6 -10) scale(0.7)">${sun}</g>${cloud()}`);
@@ -55,66 +50,162 @@ function icon(key, x, y, s, color) {
   }
 }
 
-function round(x, y, w, h, r) { return `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="${r}" ry="${r}"/>`; }
+function navIcon(key, x, y, s, col) {
+  const g = (inner) => `<g transform="translate(${x} ${y}) scale(${s / 100})" fill="none" stroke="${col}" stroke-width="7" stroke-linecap="round" stroke-linejoin="round">${inner}</g>`;
+  switch (key) {
+    case "weather": return g(`<circle cx="38" cy="40" r="16"/><path d="M40 78 a16 16 0 0 1 2 -31 a21 21 0 0 1 40 -3 a14 14 0 0 1 1 34 Z"/>`);
+    case "hourly": return g(`<line x1="20" y1="80" x2="20" y2="56"/><line x1="40" y1="80" x2="40" y2="40"/><line x1="60" y1="80" x2="60" y2="28"/><line x1="80" y1="80" x2="80" y2="50"/>`);
+    case "clock": return g(`<circle cx="50" cy="50" r="34"/><path d="M50 30 v22 l14 10"/>`);
+    case "radar": return g(`<circle cx="50" cy="50" r="12"/><path d="M50 50 L50 14 A36 36 0 0 1 82 68" /><circle cx="50" cy="50" r="30" stroke-opacity="0.5"/>`);
+    default: return g(`<circle cx="50" cy="50" r="30"/>`);
+  }
+}
 
-export function renderSVG(d) {
-  const t = d.time; // {hhmm, ampm, dateLine}
-  const cur = d.current; // {temp, code, feels, hum, wind, hi, lo}
-  const [curLabel, curIcon] = wmo(cur.code);
-  const days = d.days; // [{dow, code, hi, lo}]
-
-  const divX = 760;
-  // forecast strip geometry
-  const stripY = 452, stripH = 116, pad = 48, gap = 18;
-  const n = days.length;
-  const colW = (W - pad * 2 - gap * (n - 1)) / n;
-
-  const fcCols = days.map((day, i) => {
-    const x = pad + i * (colW + gap);
-    const [, ic] = wmo(day.code);
-    return `
-      <g>
-        ${round(x, stripY, colW, stripH, 18).replace("<rect", `<rect fill="${i === 0 ? C.bg1 : C.card}" stroke="${C.cardEdge}" stroke-width="1.5"`)}
-        <text x="${x + colW / 2}" y="${stripY + 30}" text-anchor="middle" font-size="24" font-weight="700" fill="${i === 0 ? C.accent : C.sub}">${esc(day.dow)}</text>
-        ${icon(ic, x + colW / 2 - 28, stripY + 28, 56, C.ink)}
-        <text x="${x + colW / 2}" y="${stripY + stripH - 20}" text-anchor="middle" font-size="26" fill="${C.ink}"><tspan font-weight="700">${day.hi}°</tspan><tspan fill="${C.sub}">  ${day.lo}°</tspan></text>
-      </g>`;
+// Reusable "rain chance across the next N hours" bar strip, hourly-page style.
+function precipStrip(hours, x, y, w, { title, maxH = 56, n = 12, labelEvery = 3 } = {}) {
+  const hrs = hours.slice(0, n);
+  const gap = 8, colW = (w - gap * (hrs.length - 1)) / hrs.length;
+  const base = y + (title ? 24 : 0) + maxH + 20;
+  const bars = hrs.map((h, i) => {
+    const bx = x + i * (colW + gap), cx = bx + colW / 2;
+    const bh = Math.max(3, (Math.max(0, h.pop) / 100) * maxH);
+    const by = base - bh;
+    const strong = h.pop >= 25;
+    return `<g>
+      ${rrect(cx - Math.min(13, colW / 2 - 2), by, Math.min(26, colW - 4), bh, 7, `fill="${strong ? C.cool : C.accentDim}"`)}
+      ${h.pop >= 20 ? `<text x="${cx}" y="${by - 8}" text-anchor="middle" font-size="19" font-weight="700" fill="${C.cool}">${h.pop}%</text>` : ""}
+      ${i % labelEvery === 0 ? `<text x="${cx}" y="${base + 24}" text-anchor="middle" font-size="18" fill="${C.faint}">${esc(h.label)}</text>` : ""}
+    </g>`;
   }).join("");
+  return `${title ? `<text x="${x}" y="${y + 14}" font-size="20" font-weight="700" fill="${C.sub}" letter-spacing="1">${esc(title)}</text>` : ""}
+    <line x1="${x}" y1="${base}" x2="${x + w}" y2="${base}" stroke="${C.cardEdge}" stroke-width="1.5"/>
+    ${bars}`;
+}
 
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" font-family="Helvetica, Arial, sans-serif">
-  <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="${C.bg1}"/><stop offset="1" stop-color="${C.bg0}"/>
-    </linearGradient>
-  </defs>
+// ---- pages ----
+function pageWeather(d, a) {
+  const [label, ic] = wmo(d.current.code);
+  const x0 = a.x + 44;
+  const divX = a.x + 560;
+  const n = d.days.length, gap = 16, pad = 44;
+  const colW = (a.w - pad * 2 - gap * (n - 1)) / n;
+  const stripY = 452, stripH = 116;
+  const strip = d.days.map((day, i) => {
+    const x = a.x + pad + i * (colW + gap);
+    const [, dic] = wmo(day.code);
+    return `<g>${rrect(x, stripY, colW, stripH, 18, `fill="${i === 0 ? C.bg1 : C.card}" stroke="${C.cardEdge}" stroke-width="1.5"`)}
+      <text x="${x + colW / 2}" y="${stripY + 30}" text-anchor="middle" font-size="23" font-weight="700" fill="${i === 0 ? C.accent : C.sub}">${esc(day.dow)}</text>
+      ${icon(dic, x + colW / 2 - 26, stripY + 28, 52)}
+      <text x="${x + colW / 2}" y="${stripY + stripH - 20}" text-anchor="middle" font-size="25"><tspan font-weight="700" fill="${C.ink}">${day.hi}°</tspan><tspan fill="${C.sub}">  ${day.lo}°</tspan></text></g>`;
+  }).join("");
+  const pstrip = precipStrip(d.hours, x0, 312, divX - 24 - x0, { title: "RAIN CHANCE · NEXT 12H", maxH: 50, n: 12, labelEvery: 3 });
+  return `
+    <text x="${x0}" y="${236}" font-size="168" font-weight="800" fill="${C.ink}" letter-spacing="-4">${esc(d.time.hhmm)}<tspan font-size="60" fill="${C.sub}" dx="12">${esc(d.time.ampm)}</tspan></text>
+    <text x="${x0 + 6}" y="${292}" font-size="36" font-weight="600" fill="${C.sub}">${esc(d.time.dateLine)}</text>
+    ${pstrip}
+    <line x1="${divX}" y1="110" x2="${divX}" y2="392" stroke="${C.cardEdge}" stroke-width="2"/>
+    ${icon(ic, divX + 36, 120, 140)}
+    <text x="${divX + 200}" y="268" font-size="160" font-weight="800" fill="${C.ink}">${d.current.temp}<tspan font-size="74" dy="-66" fill="${C.sub}">°</tspan></text>
+    <text x="${divX + 40}" y="322" font-size="38" font-weight="600" fill="${C.ink}">${esc(label)}</text>
+    ${[["Feels", `${d.current.feels}°`], ["Humidity", `${d.current.hum}%`], ["Wind", `${d.current.wind} mph`], ["Hi / Lo", `${d.current.hi}° / ${d.current.lo}°`]]
+      .map(([k, v], i) => { const x = divX + 40 + i * 190; return `<text x="${x}" y="372" font-size="21" fill="${C.faint}">${esc(k)}</text><text x="${x}" y="406" font-size="32" font-weight="700" fill="${C.ink}">${esc(v)}</text>`; }).join("")}
+    ${strip}`;
+}
+
+function pageHourly(d, a) {
+  const pad = 44, gap = 14, n = Math.min(d.hours.length, 12);
+  const colW = (a.w - pad * 2 - gap * (n - 1)) / n;
+  const botBase = 470, barMax = 190;
+  const temps = d.hours.slice(0, n).map((h) => h.temp);
+  const tmin = Math.min(...temps), tmax = Math.max(...temps), span = Math.max(1, tmax - tmin);
+  const cols = d.hours.slice(0, n).map((h, i) => {
+    const x = a.x + pad + i * (colW + gap), cx = x + colW / 2;
+    const [, ic] = wmo(h.code);
+    const barH = 30 + ((h.temp - tmin) / span) * barMax;
+    const barY = botBase - barH;
+    return `<g>
+      <text x="${cx}" y="128" text-anchor="middle" font-size="22" font-weight="700" fill="${i === 0 ? C.accent : C.sub}">${esc(h.label)}</text>
+      ${icon(ic, cx - 24, 146, 48)}
+      <text x="${cx}" y="${barY - 14}" text-anchor="middle" font-size="30" font-weight="800" fill="${C.ink}">${h.temp}°</text>
+      ${rrect(cx - 16, barY, 32, barH, 12, `fill="${i === 0 ? C.accent : C.accentDim}"`)}
+      ${h.pop > 5 ? `<text x="${cx}" y="${botBase + 32}" text-anchor="middle" font-size="22" fill="${C.cool}">${h.pop}%</text>` : ""}
+    </g>`;
+  }).join("");
+  return `
+    <line x1="${a.x + pad}" y1="${botBase}" x2="${a.x + a.w - pad}" y2="${botBase}" stroke="${C.cardEdge}" stroke-width="2"/>
+    <text x="${a.x + pad}" y="${botBase + 32}" font-size="20" fill="${C.faint}">precip</text>
+    ${cols}`;
+}
+
+function pageClock(d, a) {
+  const cx = a.x + a.w / 2;
+  const sun = d.sun || { rise: "—", set: "—", dayLen: "—" };
+  return `
+    <text x="${cx}" y="300" text-anchor="middle" font-size="280" font-weight="800" fill="${C.ink}" letter-spacing="-6">${esc(d.time.hhmm)}<tspan font-size="96" fill="${C.sub}" dx="10">${esc(d.time.ampm)}</tspan></text>
+    <text x="${cx}" y="392" text-anchor="middle" font-size="48" font-weight="600" fill="${C.sub}">${esc(d.time.dateLine)}</text>
+    ${[["Sunrise", sun.rise], ["Daylight", sun.dayLen], ["Sunset", sun.set]].map(([k, v], i) => {
+      const x = cx + (i - 1) * 380;
+      return `<text x="${x}" y="488" text-anchor="middle" font-size="24" fill="${C.faint}">${esc(k)}</text><text x="${x}" y="532" text-anchor="middle" font-size="40" font-weight="700" fill="${C.ink}">${esc(v)}</text>`;
+    }).join("")}`;
+}
+
+function pageRadar(d, a) {
+  const m = 24, imgH = H - m * 2, imgW = Math.round(imgH * 600 / 550);
+  const ix = a.x + m, iy = m;
+  const [label] = wmo(d.current.code);
+  const px = ix + imgW + 36;
+  const img = d.radarHref
+    ? `<clipPath id="rc"><rect x="${ix}" y="${iy}" width="${imgW}" height="${imgH}" rx="20"/></clipPath>
+       <image x="${ix}" y="${iy}" width="${imgW}" height="${imgH}" preserveAspectRatio="xMidYMid slice" clip-path="url(#rc)" href="${d.radarHref}"/>
+       ${rrect(ix, iy, imgW, imgH, 20, `fill="none" stroke="${C.cardEdge}" stroke-width="2"`)}`
+    : `${rrect(ix, iy, imgW, imgH, 20, `fill="${C.card}" stroke="${C.cardEdge}" stroke-width="2"`)}
+       <text x="${ix + imgW / 2}" y="${iy + imgH / 2}" text-anchor="middle" font-size="26" fill="${C.faint}">radar unavailable</text>`;
+  return `
+    ${img}
+    <text x="${px}" y="150" font-size="30" font-weight="700" fill="${C.sub}" letter-spacing="2">RADAR</text>
+    <text x="${px}" y="196" font-size="24" fill="${C.faint}">${esc(d.radarStation || "")} · base reflectivity</text>
+    <text x="${px}" y="320" font-size="150" font-weight="800" fill="${C.ink}">${d.current.temp}<tspan font-size="70" dy="-60" fill="${C.sub}">°</tspan></text>
+    <text x="${px}" y="372" font-size="34" font-weight="600" fill="${C.ink}">${esc(label)}</text>
+    ${[["Feels", `${d.current.feels}°`], ["Humidity", `${d.current.hum}%`], ["Wind", `${d.current.wind} mph`]]
+      .map(([k, v], i) => { const x = px + i * 210; return `<text x="${x}" y="446" font-size="21" fill="${C.faint}">${esc(k)}</text><text x="${x}" y="480" font-size="32" font-weight="700" fill="${C.ink}">${esc(v)}</text>`; }).join("")}`;
+}
+
+export const PAGES = [
+  { id: "weather", label: "Weather", nav: "weather", render: pageWeather },
+  { id: "hourly", label: "Hourly", nav: "hourly", render: pageHourly },
+  { id: "radar", label: "Radar", nav: "radar", render: pageRadar },
+  { id: "clock", label: "Clock", nav: "clock", render: pageClock },
+];
+
+function rail(active) {
+  const slotH = 128, top = 96;
+  const items = PAGES.map((p, i) => {
+    const on = p.id === active;
+    const y = top + i * slotH;
+    const col = on ? C.accent : C.sub;
+    return `<g data-page="${p.id}" style="cursor:pointer">
+      ${on ? rrect(16, y, RAIL_W - 32, slotH - 16, 20, `fill="${C.accentDim}"`) : ""}
+      ${navIcon(p.nav, RAIL_W / 2 - 30, y + 14, 60, col)}
+      <text x="${RAIL_W / 2}" y="${y + slotH - 24}" text-anchor="middle" font-size="24" font-weight="${on ? 700 : 600}" fill="${col}">${esc(p.label)}</text>
+    </g>`;
+  }).join("");
+  return `<g>
+    ${rrect(0, 0, RAIL_W, H, 0, `fill="${C.rail}"`)}
+    <line x1="${RAIL_W}" y1="0" x2="${RAIL_W}" y2="${H}" stroke="${C.cardEdge}" stroke-width="2"/>
+    <circle cx="${RAIL_W / 2}" cy="48" r="7" fill="${C.accent}"/>
+    ${items}</g>`;
+}
+
+export function renderSVG(d, opts = {}) {
+  const active = PAGES.some((p) => p.id === opts.page) ? opts.page : PAGES[0].id;
+  const page = PAGES.find((p) => p.id === active);
+  const a = { x: RAIL_W, y: 0, w: W - RAIL_W, h: H };
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" font-family="${FONT}">
+  <defs><linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${C.bg1}"/><stop offset="1" stop-color="${C.bg0}"/></linearGradient></defs>
   <rect width="${W}" height="${H}" fill="url(#bg)"/>
-
-  <!-- location + updated -->
-  <text x="48" y="58" font-size="26" font-weight="700" fill="${C.sub}" letter-spacing="2">${esc(d.place.toUpperCase())}</text>
-  <text x="${W - 48}" y="58" text-anchor="end" font-size="22" fill="${C.faint}">updated ${esc(d.updated)}</text>
-
-  <!-- clock -->
-  <text x="48" y="250" font-size="210" font-weight="800" fill="${C.ink}" letter-spacing="-4">${esc(t.hhmm)}<tspan font-size="70" fill="${C.sub}" dx="14">${esc(t.ampm)}</tspan></text>
-  <text x="54" y="330" font-size="40" font-weight="600" fill="${C.sub}">${esc(t.dateLine)}</text>
-
-  <!-- divider -->
-  <line x1="${divX}" y1="96" x2="${divX}" y2="380" stroke="${C.cardEdge}" stroke-width="2"/>
-
-  <!-- current weather -->
-  ${icon(curIcon, divX + 40, 110, 150, C.ink)}
-  <text x="${divX + 220}" y="258" font-size="170" font-weight="800" fill="${C.ink}">${cur.temp}<tspan font-size="80" dy="-70" fill="${C.sub}">°</tspan></text>
-  <text x="${divX + 44}" y="318" font-size="40" font-weight="600" fill="${C.ink}">${esc(curLabel)}</text>
-
-  <!-- current detail chips -->
-  ${[
-    ["Feels", `${cur.feels}°`], ["Humidity", `${cur.hum}%`], ["Wind", `${cur.wind} mph`], ["Hi / Lo", `${cur.hi}° / ${cur.lo}°`],
-  ].map(([k, v], i) => {
-    const x = divX + 44 + i * 200;
-    return `<text x="${x}" y="368" font-size="22" fill="${C.faint}">${esc(k)}</text>
-            <text x="${x}" y="402" font-size="34" font-weight="700" fill="${C.ink}">${esc(v)}</text>`;
-  }).join("")}
-
-  <!-- forecast strip -->
-  ${fcCols}
+  <text x="${a.x + 44}" y="58" font-size="25" font-weight="700" fill="${C.sub}" letter-spacing="2">${esc(d.place.toUpperCase())}</text>
+  <text x="${W - 44}" y="58" text-anchor="end" font-size="21" fill="${C.faint}">updated ${esc(d.updated)}</text>
+  ${page.render(d, a)}
+  ${rail(active)}
 </svg>`;
 }
