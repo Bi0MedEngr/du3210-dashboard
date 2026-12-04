@@ -5,7 +5,7 @@ A widescreen info dashboard (1600×600) for a repurposed DU3210 "streaming mirro
 (`sdvcam`, no camera on this board) is replaced by a thin on-device client that
 fetches a rendered PNG over HTTPS and blits it to `/dev/fb0`.
 
-A left **nav rail** selects pages: **Weather**, **Hourly**, **Radar**, **Clock**.
+A left **nav rail** selects pages: **Weather**, **Hourly**, **Radar**, **Clock**, **Claude**.
 
 ## Pieces
 
@@ -30,7 +30,7 @@ https://bi0medengr.github.io/du3210-dashboard/
 Query string overrides:
 `?page=radar&lat=29.78&lon=-95.82&place=Katy,%20TX&tz=America/Chicago&radar=KHGX`
 
-- `page` — `weather` | `hourly` | `radar` | `clock`
+- `page` — `weather` | `hourly` | `radar` | `clock` | `claude`
 - `radar` — NWS RIDGE station (e.g. `KHGX` for Houston/Katy)
 
 ## Worker (device image source)
@@ -39,12 +39,29 @@ Query string overrides:
 cd worker
 npm install
 npx wrangler deploy        # first run prompts a Cloudflare login
+./set-secrets.sh           # copies the claude-relay token into RELAY_TOKEN
 ```
 
 The device requests, e.g.:
 `https://du3210-dashboard.<subdomain>.workers.dev/?page=weather`
 
 Weather comes from Open-Meteo; radar from NWS RIDGE. No API keys.
+
+## Claude page
+
+Claude Code usage (5-hour and 7-day limits as rings, colored green/yellow/red at
+60/85%; context as a number; model; freshness). The Worker reads it server-side
+from the `claude-relay` Worker with the `RELAY_TOKEN` secret. The token never
+reaches the device or the browser. `GET /claude.json` serves the same display
+model (no project name) to the Pages preview, which shows sample data until the
+Worker is deployed.
+
+The Mac's status line only feeds the relay when it's set to push there every
+time: `"always": true` in `~/.claude/claude-meter/relay.json`. Without it the
+relay is only a fallback and goes stale while the ring board is on the LAN.
+
+Optional: set a `DASH_KEY` secret to require `?key=` for the Claude page and
+`/claude.json`.
 
 ## Local preview
 

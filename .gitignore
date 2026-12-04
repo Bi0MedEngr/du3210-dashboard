@@ -5,3 +5,4 @@ preview-*.png
 preview.svg
 preview.png
 .DS_Store
+.dev.vars

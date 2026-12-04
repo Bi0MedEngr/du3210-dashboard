@@ -56,6 +56,7 @@ function navIcon(key, x, y, s, col) {
     case "weather": return g(`<circle cx="38" cy="40" r="16"/><path d="M40 78 a16 16 0 0 1 2 -31 a21 21 0 0 1 40 -3 a14 14 0 0 1 1 34 Z"/>`);
     case "hourly": return g(`<line x1="20" y1="80" x2="20" y2="56"/><line x1="40" y1="80" x2="40" y2="40"/><line x1="60" y1="80" x2="60" y2="28"/><line x1="80" y1="80" x2="80" y2="50"/>`);
     case "clock": return g(`<circle cx="50" cy="50" r="34"/><path d="M50 30 v22 l14 10"/>`);
+    case "claude": return g(`<path d="M16 70 A36 36 0 1 1 84 70"/><path d="M50 64 L68 38"/><circle cx="50" cy="64" r="4"/>`);
     case "radar": return g(`<circle cx="50" cy="50" r="12"/><path d="M50 50 L50 14 A36 36 0 0 1 82 68" /><circle cx="50" cy="50" r="30" stroke-opacity="0.5"/>`);
     default: return g(`<circle cx="50" cy="50" r="30"/>`);
   }
@@ -170,29 +171,72 @@ function pageRadar(d, a) {
       .map(([k, v], i) => { const x = px + i * 210; return `<text x="${x}" y="446" font-size="21" fill="${C.faint}">${esc(k)}</text><text x="${x}" y="480" font-size="32" font-weight="700" fill="${C.ink}">${esc(v)}</text>`; }).join("")}`;
 }
 
+const LEVEL = { ok: "#4cd97b", warn: "#ffc83d", bad: "#ff5a5a" };
+const level = (pct) => (pct >= 85 ? LEVEL.bad : pct >= 60 ? LEVEL.warn : LEVEL.ok);
+const ago = (s) => (s < 60 ? `${s}s ago` : s < 3600 ? `${Math.round(s / 60)}m ago` : `${Math.round(s / 3600)}h ago`);
+const STALE_S = 15 * 60;
+
+function ring(cx, cy, r, sw, w, label) {
+  if (!w) {
+    return `<circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="${C.cardEdge}" stroke-width="${sw}"/>
+      <text x="${cx}" y="${cy + 18}" text-anchor="middle" font-size="56" font-weight="800" fill="${C.faint}">\u2014</text>
+      <text x="${cx}" y="${cy + r + sw + 44}" text-anchor="middle" font-size="22" font-weight="700" fill="${C.sub}" letter-spacing="1">${esc(label)}</text>`;
+  }
+  const col = level(w.pct), len = 2 * Math.PI * r, p = Math.max(0, Math.min(100, w.pct)) / 100;
+  return `<circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="${col}" stroke-opacity="0.2" stroke-width="${sw}"/>
+    ${p > 0 ? `<circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="${col}" stroke-width="${sw}" stroke-linecap="round" stroke-dasharray="${(len * p).toFixed(1)} ${len.toFixed(1)}" transform="rotate(-90 ${cx} ${cy})"/>` : ""}
+    <text x="${cx}" y="${cy + 30}" text-anchor="middle" font-size="96" font-weight="800" fill="${C.ink}">${Math.round(w.pct)}<tspan font-size="44" fill="${C.sub}">%</tspan></text>
+    <text x="${cx}" y="${cy + r + sw + 44}" text-anchor="middle" font-size="22" font-weight="700" fill="${C.sub}" letter-spacing="1">${esc(label)}</text>
+    ${w.resetIn ? `<text x="${cx}" y="${cy + r + sw + 78}" text-anchor="middle" font-size="22" fill="${C.faint}">resets in ${esc(w.resetIn)} \u00b7 ${esc(w.resetAt)}</text>` : ""}`;
+}
+
+function pageClaude(d, a) {
+  const c = d.claude;
+  if (!c) {
+    const cx = a.x + a.w / 2;
+    return `<text x="${cx}" y="290" text-anchor="middle" font-size="44" font-weight="700" fill="${C.sub}">No Claude usage data yet</text>
+      <text x="${cx}" y="340" text-anchor="middle" font-size="24" fill="${C.faint}">The status line pushes to the relay every 30 s while Claude Code runs.</text>`;
+  }
+  const cy = 290, r = 140, sw = 28;
+  const px = a.x + 930;
+  const stale = c.age > STALE_S;
+  return `
+    ${ring(a.x + 250, cy, r, sw, c.five, "5-HOUR SESSION")}
+    ${ring(a.x + 640, cy, r, sw, c.week, "7-DAY WEEK")}
+    <text x="${px}" y="170" font-size="22" font-weight="700" fill="${C.sub}" letter-spacing="1">CONTEXT</text>
+    <text x="${px}" y="262" font-size="96" font-weight="800" fill="${C.ink}">${c.ctx ? Math.round(c.ctx.pct) : "\u2014"}<tspan font-size="44" fill="${C.sub}">${c.ctx ? "%" : ""}</tspan></text>
+    <text x="${px}" y="304" font-size="26" fill="${C.faint}">${c.ctx ? `${esc(c.ctx.used)} / ${esc(c.ctx.size)} tokens` : ""}</text>
+    <text x="${px}" y="392" font-size="22" font-weight="700" fill="${C.sub}" letter-spacing="1">MODEL</text>
+    <text x="${px}" y="438" font-size="40" font-weight="700" fill="${C.ink}">${esc(c.model || "\u2014")}</text>
+    <text x="${px}" y="520" font-size="22" fill="${stale ? C.warm : C.faint}">${c.sample ? "sample data" : stale ? `stale \u00b7 last push ${ago(c.age)}` : `live \u00b7 ${ago(c.age)}`}</text>`;
+}
+
 export const PAGES = [
   { id: "weather", label: "Weather", nav: "weather", render: pageWeather },
   { id: "hourly", label: "Hourly", nav: "hourly", render: pageHourly },
   { id: "radar", label: "Radar", nav: "radar", render: pageRadar },
   { id: "clock", label: "Clock", nav: "clock", render: pageClock },
+  { id: "claude", label: "Claude", nav: "claude", render: pageClaude, header: (d) => ({ left: "CLAUDE CODE USAGE", right: d.claude && !d.claude.sample ? `updated ${ago(d.claude.age)}` : "" }) },
 ];
 
 function rail(active) {
-  const slotH = 128, top = 96;
+  const top = PAGES.length > 4 ? 76 : 96;
+  const slotH = Math.min(128, Math.floor((H - top - 8) / PAGES.length));
+  const iconS = Math.min(60, slotH - 52);
   const items = PAGES.map((p, i) => {
     const on = p.id === active;
     const y = top + i * slotH;
     const col = on ? C.accent : C.sub;
     return `<g data-page="${p.id}" style="cursor:pointer">
-      ${on ? rrect(16, y, RAIL_W - 32, slotH - 16, 20, `fill="${C.accentDim}"`) : ""}
-      ${navIcon(p.nav, RAIL_W / 2 - 30, y + 14, 60, col)}
-      <text x="${RAIL_W / 2}" y="${y + slotH - 24}" text-anchor="middle" font-size="24" font-weight="${on ? 700 : 600}" fill="${col}">${esc(p.label)}</text>
+      ${on ? rrect(16, y, RAIL_W - 32, slotH - 12, 20, `fill="${C.accentDim}"`) : ""}
+      ${navIcon(p.nav, RAIL_W / 2 - iconS / 2, y + 10, iconS, col)}
+      <text x="${RAIL_W / 2}" y="${y + slotH - 22}" text-anchor="middle" font-size="${slotH < 120 ? 22 : 24}" font-weight="${on ? 700 : 600}" fill="${col}">${esc(p.label)}</text>
     </g>`;
   }).join("");
   return `<g>
     ${rrect(0, 0, RAIL_W, H, 0, `fill="${C.rail}"`)}
     <line x1="${RAIL_W}" y1="0" x2="${RAIL_W}" y2="${H}" stroke="${C.cardEdge}" stroke-width="2"/>
-    <circle cx="${RAIL_W / 2}" cy="48" r="7" fill="${C.accent}"/>
+    <circle cx="${RAIL_W / 2}" cy="${top / 2}" r="7" fill="${C.accent}"/>
     ${items}</g>`;
 }
 
@@ -200,11 +244,12 @@ export function renderSVG(d, opts = {}) {
   const active = PAGES.some((p) => p.id === opts.page) ? opts.page : PAGES[0].id;
   const page = PAGES.find((p) => p.id === active);
   const a = { x: RAIL_W, y: 0, w: W - RAIL_W, h: H };
+  const hdr = page.header ? page.header(d) : { left: d.place.toUpperCase(), right: `updated ${d.updated}` };
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" font-family="${FONT}">
   <defs><linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${C.bg1}"/><stop offset="1" stop-color="${C.bg0}"/></linearGradient></defs>
   <rect width="${W}" height="${H}" fill="url(#bg)"/>
-  <text x="${a.x + 44}" y="58" font-size="25" font-weight="700" fill="${C.sub}" letter-spacing="2">${esc(d.place.toUpperCase())}</text>
-  <text x="${W - 44}" y="58" text-anchor="end" font-size="21" fill="${C.faint}">updated ${esc(d.updated)}</text>
+  <text x="${a.x + 44}" y="58" font-size="25" font-weight="700" fill="${C.sub}" letter-spacing="2">${esc(hdr.left)}</text>
+  <text x="${W - 44}" y="58" text-anchor="end" font-size="21" fill="${C.faint}">${esc(hdr.right)}</text>
   ${page.render(d, a)}
   ${rail(active)}
 </svg>`;

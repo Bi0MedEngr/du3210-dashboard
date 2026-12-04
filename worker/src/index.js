@@ -3,7 +3,7 @@ import resvgWasm from "@resvg/resvg-wasm/index_bg.wasm";
 import regularTtf from "../../fonts/DejaVuSans.ttf";
 import boldTtf from "../../fonts/DejaVuSans-Bold.ttf";
 import { renderSVG, PAGES } from "../../dashboard.mjs";
-import { resolveConfig, getWeather, buildData, SAMPLE, radarUrl } from "../../data.mjs";
+import { resolveConfig, getWeather, buildData, SAMPLE, radarUrl, buildClaude } from "../../data.mjs";
 
 const REG = new Uint8Array(regularTtf);
 const BOLD = new Uint8Array(boldTtf);
@@ -20,12 +20,34 @@ function b64(bytes) {
   return btoa(s);
 }
 
+function same(a, b) {
+  const x = new TextEncoder().encode(a), y = new TextEncoder().encode(b);
+  return x.byteLength === y.byteLength && crypto.subtle.timingSafeEqual(x, y);
+}
+
+// Optional gate for the usage data: only enforced when the DASH_KEY secret is set.
+const keyOk = (url, env) => !env.DASH_KEY || same(url.searchParams.get("key") || "", env.DASH_KEY);
+
+async function claudeUsage(env, cfg) {
+  if (!env.RELAY_TOKEN) return null;
+  try {
+    const r = await fetch(`${env.RELAY_URL}/usage`, { headers: { authorization: `Bearer ${env.RELAY_TOKEN}` } });
+    return r.ok ? buildClaude(await r.json(), new Date(), cfg.tz) : null;
+  } catch {
+    return null;
+  }
+}
+
 export default {
-  async fetch(request) {
+  async fetch(request, env) {
     const url = new URL(request.url);
     if (url.pathname === "/health") return new Response("ok");
 
     const cfg = resolveConfig(url.search);
+    if (url.pathname === "/claude.json") {
+      if (!keyOk(url, env)) return new Response("unauthorized\n", { status: 401, headers: { "access-control-allow-origin": "*" } });
+      return Response.json(await claudeUsage(env, cfg), { headers: { "cache-control": "no-store", "access-control-allow-origin": "*" } });
+    }
     let page = url.searchParams.get("page");
     if (!PAGES.some((p) => p.id === page)) page = PAGES[0].id;
 
@@ -44,6 +66,8 @@ export default {
       } catch { /* leave null -> placeholder */ }
     }
 
+    data.claude = page === "claude" && keyOk(url, env) ? await claudeUsage(env, cfg) : null;
+
     const svg = renderSVG(data, { page });
     await ensureWasm();
     const resvg = new Resvg(svg, {
@@ -54,7 +78,7 @@ export default {
     return new Response(png, {
       headers: {
         "content-type": "image/png",
-        "cache-control": "public, max-age=60",
+        "cache-control": page === "claude" ? "no-store" : "public, max-age=60",
         "access-control-allow-origin": "*",
       },
     });

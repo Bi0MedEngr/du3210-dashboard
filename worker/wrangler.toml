@@ -6,3 +6,10 @@ compatibility_date = "2024-09-23"
 type = "Data"
 globs = ["**/*.ttf"]
 fallthrough = true
+
+[vars]
+RELAY_URL = "https://claude-relay.kris-hoffman.workers.dev"
+
+# Secrets (not in this file):
+#   RELAY_TOKEN - same token as the claude-relay Worker; set with ./set-secrets.sh
+#   DASH_KEY    - optional; when set, the Claude page and /claude.json need ?key=<DASH_KEY>

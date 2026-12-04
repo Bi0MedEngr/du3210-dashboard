@@ -101,8 +101,35 @@ export function SAMPLE(now, cfg) {
     sun: { rise: "6:58 AM", set: "5:24 PM", dayLen: "10h 26m" },
     radarStation: cfg.radar,
     radarHref: radarUrl(cfg.radar),
+    claude: SAMPLE_CLAUDE,
   };
 }
+
+function until(epochS, now) {
+  const s = Math.max(0, Math.round(epochS - now.getTime() / 1000));
+  const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60);
+  return d ? `${d}d ${h}h` : h ? `${h}h ${m}m` : `${m}m`;
+}
+
+function tokens(n) {
+  return n >= 1e6 ? `${+(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : String(n);
+}
+
+// Relay /usage body -> display model. Project name is deliberately dropped.
+export function buildClaude(raw, now, tz) {
+  if (!raw || raw.age_s === -1 || raw.five_pct == null && raw.week_pct == null) return null;
+  const at = (epochS) => new Intl.DateTimeFormat("en-US", { timeZone: tz, weekday: "short", hour: "numeric", minute: "2-digit" }).format(new Date(epochS * 1000));
+  const win = (pct, reset) => pct == null ? null : { pct, resetIn: reset ? until(reset, now) : "", resetAt: reset ? at(reset) : "" };
+  return {
+    five: win(raw.five_pct, raw.five_reset),
+    week: win(raw.week_pct, raw.week_reset),
+    ctx: raw.ctx_pct == null ? null : { pct: raw.ctx_pct, used: tokens(raw.ctx_tokens || 0), size: tokens(raw.ctx_size || 0) },
+    model: raw.model || "",
+    age: raw.age_s ?? 0,
+  };
+}
+
+export const SAMPLE_CLAUDE = { five: { pct: 47, resetIn: "1h 52m", resetAt: "Fri 4:10 PM" }, week: { pct: 63, resetIn: "1d 12h", resetAt: "Sun 3:00 AM" }, ctx: { pct: 21, used: "86k", size: "1M" }, model: "Opus 5.5", age: 12, sample: true };
 
 export async function loadDashboardData(now, cfg, fetchImpl = fetch) {
   try {
