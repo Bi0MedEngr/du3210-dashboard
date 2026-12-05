@@ -35,6 +35,7 @@ wifi_up() {
 
 sd_loop() {  # installed mode: the stock app used to mount the card
   mkdir -p /mnt/extsd
+  n=0
   while :; do
     if ! grep -q " /mnt/extsd " /proc/mounts; then
       for d in /dev/mmcblk0p1 /dev/mmcblk0; do
@@ -44,6 +45,15 @@ sd_loop() {  # installed mode: the stock app used to mount the card
       umount -l /mnt/extsd && log "sd removed"
     fi
     [ -f /tmp/dash.log ] && [ $(wc -c < /tmp/dash.log) -gt 1000000 ] && tail -c 200000 /tmp/dash.log > /tmp/dash.log.1 && mv /tmp/dash.log.1 /tmp/dash.log
+    # If the card has a dash/ folder, leave diagnostics and the log there for debugging.
+    if [ -d /mnt/extsd/dash ]; then
+      if [ ! -f /tmp/dash_diag_done ]; then
+        mkdir -p /mnt/extsd/dash/log && DASH_HOME=$H sh $H/diag.sh > /mnt/extsd/dash/log/diag.txt 2>&1
+        touch /tmp/dash_diag_done
+      fi
+      n=$((n + 1))
+      [ $((n % 12)) -eq 1 ] && cp /tmp/dash.log /mnt/extsd/dash/log/dash.log 2>/dev/null && sync
+    fi
     sleep 5
   done
 }
