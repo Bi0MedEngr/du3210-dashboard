@@ -9,6 +9,11 @@ const REG = new Uint8Array(regularTtf);
 const BOLD = new Uint8Array(boldTtf);
 
 let wasmReady;
+
+// Rendering is close to the free plan's CPU limit (error 1102 -> 503), so keep each
+// rendered page for a short while in the isolate; workers.dev has no Cache API.
+const RENDERED = new Map();
+const RENDER_TTL_MS = 20000;
 function ensureWasm() {
   if (!wasmReady) wasmReady = initWasm(resvgWasm);
   return wasmReady;
@@ -54,6 +59,10 @@ export default {
     let page = url.searchParams.get("page");
     if (!PAGES.some((p) => p.id === page)) page = PAGES[0].id;
 
+    const cacheKey = `${url.search}|${keyOk(url, env)}`;
+    const hit = RENDERED.get(cacheKey);
+    if (hit && Date.now() - hit.at < RENDER_TTL_MS) return pngResponse(hit.png);
+
     let data;
     try {
       data = buildData(new Date(), await getWeather(cfg), cfg);
@@ -77,13 +86,18 @@ export default {
       font: { fontBuffers: [REG, BOLD], defaultFontFamily: "DejaVu Sans", loadSystemFonts: false },
     });
     const png = resvg.render().asPng();
-
-    return new Response(png, {
-      headers: {
-        "content-type": "image/png",
-        "cache-control": "no-store",
-        "access-control-allow-origin": "*",
-      },
-    });
+    if (RENDERED.size > 50) RENDERED.clear();
+    RENDERED.set(cacheKey, { at: Date.now(), png });
+    return pngResponse(png);
   },
 };
+
+function pngResponse(png) {
+  return new Response(png, {
+    headers: {
+      "content-type": "image/png",
+      "cache-control": "no-store",
+      "access-control-allow-origin": "*",
+    },
+  });
+}

@@ -71,7 +71,7 @@ static struct {
 #define FBIO_ENABLE_CACHE 0x4631
 static int stock_present(void) {
   const char *m = getenv("DASH_PRESENT");
-  return !m || !strcmp(m, "stock");
+  return m && !strcmp(m, "stock");
 }
 
 static int fb_open(void) {
@@ -147,25 +147,30 @@ static void fill(int x0, int y0, int w, int h, uint8_t r, uint8_t g, uint8_t b) 
 }
 
 // Hand the finished frame to the display. The panel is a 600x1600 portrait MIPI panel
-// and the kernel's disp rotation_sw turns the 1600x600 fb into it, but only for a
-// region marked dirty. The stock app (sdvcam's sunxifb flush) marks it with
-// FBIO_CACHE_SYNC {address, length} and then pans with the unmodified var info; a pan
-// alone shows the fb memory unrotated in the rotated geometry (the striped picture).
-// DASH_PRESENT: stock (default), pan, put, both, none.
+// and the kernel's disp rotation_sw turns the 1600x600 fb into it, but only the dirty
+// rectangle, which it reads from var.reserved[0..3] = x, y, w, h on FBIOPAN_DISPLAY
+// (what sdvcam's sunxifb flush does). A pan with an empty rectangle leaves the layer
+// unrotated: the panel shows the fb clipped to its top 600 lines (the striped picture).
+// DASH_PRESENT: dirty (default), stock (dirty + the stock app's fb cache ioctls),
+// pan, put, none.
 static void present(void) {
   const char *m = getenv("DASH_PRESENT");
-  if (!m) m = "stock";
+  if (!m) m = "dirty";
   struct fb_var_screeninfo v = fb.v;
-  if (!strcmp(m, "stock")) {
-    unsigned long sync[2] = {(unsigned long)fb.mem, (unsigned long)fb.v.yres * fb.f.line_length};
-    if (ioctl(fb.fd, FBIO_CACHE_SYNC, sync)) logf_("FBIO_CACHE_SYNC: %s", strerror(errno));
-    if (ioctl(fb.fd, FBIOPAN_DISPLAY, &v)) logf_("pan: %s", strerror(errno));
-    return;
-  }
   v.xoffset = v.yoffset = 0;
-  if (!strcmp(m, "pan") || !strcmp(m, "both"))
+  if (!strcmp(m, "dirty") || !strcmp(m, "stock")) {
+    if (!strcmp(m, "stock")) {
+      unsigned long sync[2] = {(unsigned long)fb.mem, (unsigned long)fb.v.yres * fb.f.line_length};
+      if (ioctl(fb.fd, FBIO_CACHE_SYNC, sync)) logf_("FBIO_CACHE_SYNC: %s", strerror(errno));
+    }
+    v.reserved[0] = 0;
+    v.reserved[1] = 0;
+    v.reserved[2] = fb.v.xres;
+    v.reserved[3] = fb.v.yres;
     if (ioctl(fb.fd, FBIOPAN_DISPLAY, &v)) logf_("pan: %s", strerror(errno));
-  if (!strcmp(m, "put") || !strcmp(m, "both")) {
+  } else if (!strcmp(m, "pan")) {
+    if (ioctl(fb.fd, FBIOPAN_DISPLAY, &v)) logf_("pan: %s", strerror(errno));
+  } else if (!strcmp(m, "put")) {
     v.activate = FB_ACTIVATE_NOW | FB_ACTIVATE_FORCE;
     if (ioctl(fb.fd, FBIOPUT_VSCREENINFO, &v)) logf_("put: %s", strerror(errno));
   }
@@ -478,16 +483,22 @@ int main(int argc, char **argv) {
     if (t >= next) {
       char path[64];
       snprintf(path, sizeof path, "/?page=%s", page);
+      // The Worker sometimes runs out of CPU time (Cloudflare 1102 -> HTTP 503) and a
+      // download can come back short; retry a few times before keeping the old frame.
       size_t n = 0;
-      uint8_t *png = http_get(path, &n);
+      uint8_t *png = NULL, *img = NULL;
       int w, h, c;
-      uint8_t *img = png ? stbi_load_from_memory(png, (int)n, &w, &h, &c, 4) : NULL;
+      for (int attempt = 0; attempt < 4 && !img; attempt++) {
+        if (attempt) free(png), usleep(1500 * 1000);
+        png = http_get(path, &n);
+        img = png ? stbi_load_from_memory(png, (int)n, &w, &h, &c, 4) : NULL;
+        if (png && !img) logf_("png decode failed (%zu bytes)", n);
+      }
       if (img) {
         blit_rgba(img, w > LW ? LW : w, h > LH ? LH : h);
         stbi_image_free(img);
         bad = 0, shown = 1;
       } else {
-        if (png) logf_("png decode failed (%zu bytes)", n);
         if (!shown) fill(0, 0, LW, LH, 11, 17, 32);
         bad = 1;
       }
