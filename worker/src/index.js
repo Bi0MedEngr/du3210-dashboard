@@ -31,7 +31,9 @@ const keyOk = (url, env) => !env.DASH_KEY || same(url.searchParams.get("key") ||
 async function claudeUsage(env, cfg) {
   if (!env.RELAY_TOKEN) return null;
   try {
-    const r = await fetch(`${env.RELAY_URL}/usage`, { headers: { authorization: `Bearer ${env.RELAY_TOKEN}` } });
+    const req = new Request(`${env.RELAY_URL}/usage`, { headers: { authorization: `Bearer ${env.RELAY_TOKEN}` } });
+    // Deployed Workers can't fetch another workers.dev Worker on the same account; use the service binding.
+    const r = await (env.RELAY ? env.RELAY.fetch(req) : fetch(req));
     return r.ok ? buildClaude(await r.json(), new Date(), cfg.tz) : null;
   } catch {
     return null;

@@ -7,6 +7,11 @@ type = "Data"
 globs = ["**/*.ttf"]
 fallthrough = true
 
+# Calls the claude-relay Worker directly (workers.dev -> workers.dev fetches are blocked).
+[[services]]
+binding = "RELAY"
+service = "claude-relay"
+
 [vars]
 RELAY_URL = "https://claude-relay.kris-hoffman.workers.dev"
 
