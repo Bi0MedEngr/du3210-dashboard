@@ -1,0 +1,470 @@
+// DU3210 dashboard client: fetch the page PNG from the Worker over plain HTTP,
+// draw it on /dev/fb0, switch pages on taps in the nav rail, and hand newer
+// firmware images on the SD card to the stock updater.
+//
+// Static musl armhf build (see build.sh). Settings come from the environment:
+//   DASH_URL      http://host[:port]   (required)
+//   DASH_REFRESH  seconds between refreshes (default 30)
+//   DASH_ROTATE   0/90/180/270 to override the automatic framebuffer rotation
+//   DASH_TOUCH    "swap", "invx", "invy" (comma list) to fix touch orientation
+//   DASH_SD       SD mount point for firmware updates (default /mnt/extsd)
+#define _GNU_SOURCE
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/fb.h>
+#include <linux/input.h>
+#include <netdb.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <time.h>
+#include <unistd.h>
+
+#define STBI_ONLY_PNG
+#define STBI_NO_STDIO
+#define STB_IMAGE_IMPLEMENTATION
+#include "vendor/stb_image.h"
+
+#define LW 1600
+#define LH 600
+#define MAX_BODY (6 << 20)
+
+static void logf_(const char *fmt, ...) {
+  time_t t = time(NULL);
+  struct tm tm;
+  localtime_r(&t, &tm);
+  fprintf(stderr, "%02d:%02d:%02d ", tm.tm_hour, tm.tm_min, tm.tm_sec);
+  va_list ap;
+  va_start(ap, fmt);
+  vfprintf(stderr, fmt, ap);
+  va_end(ap);
+  fputc('\n', stderr);
+}
+
+static double now_s(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return ts.tv_sec + ts.tv_nsec / 1e9;
+}
+
+// ---------------------------------------------------------------- framebuffer
+static struct {
+  int fd, rot;
+  struct fb_var_screeninfo v;
+  struct fb_fix_screeninfo f;
+  uint8_t *mem, *vis;
+  size_t len;
+} fb;
+
+static int fb_open(void) {
+  fb.fd = open("/dev/fb0", O_RDWR);
+  if (fb.fd < 0) return logf_("open /dev/fb0: %s", strerror(errno)), -1;
+  if (ioctl(fb.fd, FBIOGET_VSCREENINFO, &fb.v) || ioctl(fb.fd, FBIOGET_FSCREENINFO, &fb.f))
+    return logf_("fb ioctl: %s", strerror(errno)), -1;
+  logf_("fb0 %ux%u virt %ux%u off %u,%u bpp %u line %u smem %u  R%u/%u G%u/%u B%u/%u A%u/%u",
+        fb.v.xres, fb.v.yres, fb.v.xres_virtual, fb.v.yres_virtual, fb.v.xoffset, fb.v.yoffset,
+        fb.v.bits_per_pixel, fb.f.line_length, fb.f.smem_len, fb.v.red.offset, fb.v.red.length,
+        fb.v.green.offset, fb.v.green.length, fb.v.blue.offset, fb.v.blue.length,
+        fb.v.transp.offset, fb.v.transp.length);
+  fb.len = fb.f.smem_len;
+  fb.mem = mmap(NULL, fb.len, PROT_READ | PROT_WRITE, MAP_SHARED, fb.fd, 0);
+  if (fb.mem == MAP_FAILED) return logf_("fb mmap: %s", strerror(errno)), -1;
+  ioctl(fb.fd, FBIOBLANK, FB_BLANK_UNBLANK);
+  if (fb.v.yoffset || fb.v.xoffset) {  // show the first buffer, where we draw
+    fb.v.xoffset = fb.v.yoffset = 0;
+    if (ioctl(fb.fd, FBIOPAN_DISPLAY, &fb.v)) logf_("pan: %s", strerror(errno));
+  }
+  fb.vis = fb.mem;
+  const char *r = getenv("DASH_ROTATE");
+  fb.rot = r ? atoi(r) : (fb.v.xres < fb.v.yres ? 90 : 0);
+  logf_("rotation %d", fb.rot);
+  return 0;
+}
+
+static inline uint32_t pack(uint8_t r, uint8_t g, uint8_t b) {
+  const struct fb_var_screeninfo *v = &fb.v;
+  uint32_t p = ((uint32_t)(r >> (8 - v->red.length)) << v->red.offset) |
+               ((uint32_t)(g >> (8 - v->green.length)) << v->green.offset) |
+               ((uint32_t)(b >> (8 - v->blue.length)) << v->blue.offset);
+  if (v->transp.length) p |= ((1u << v->transp.length) - 1) << v->transp.offset;
+  return p;
+}
+
+static inline void put(unsigned x, unsigned y, uint32_t p) {
+  if (x >= fb.v.xres || y >= fb.v.yres) return;
+  uint8_t *d = fb.vis + (size_t)y * fb.f.line_length + (size_t)x * (fb.v.bits_per_pixel / 8);
+  switch (fb.v.bits_per_pixel) {
+    case 32: *(uint32_t *)d = p; break;
+    case 16: *(uint16_t *)d = (uint16_t)p; break;
+    case 24: d[0] = p; d[1] = p >> 8; d[2] = p >> 16; break;
+  }
+}
+
+// Map a logical 1600x600 point to the physical framebuffer.
+static inline void plot(int x, int y, uint32_t p) {
+  switch (fb.rot) {
+    case 90: put(fb.v.xres - 1 - y, x, p); break;
+    case 180: put(fb.v.xres - 1 - x, fb.v.yres - 1 - y, p); break;
+    case 270: put(y, fb.v.yres - 1 - x, p); break;
+    default: put(x, y, p);
+  }
+}
+
+static void blit_rgba(const uint8_t *img, int w, int h) {
+  int ox = (LW - w) / 2, oy = (LH - h) / 2;
+  for (int y = 0; y < h; y++) {
+    const uint8_t *s = img + (size_t)y * w * 4;
+    for (int x = 0; x < w; x++, s += 4) plot(ox + x, oy + y, pack(s[0], s[1], s[2]));
+  }
+}
+
+static void fill(int x0, int y0, int w, int h, uint8_t r, uint8_t g, uint8_t b) {
+  uint32_t p = pack(r, g, b);
+  for (int y = y0; y < y0 + h; y++)
+    for (int x = x0; x < x0 + w; x++) plot(x, y, p);
+}
+
+// Small status dot in the top-left corner (inside the rail): amber = fetch failing.
+static void status_dot(int bad) {
+  if (bad) fill(8, 8, 14, 14, 245, 158, 11);
+}
+
+// ---------------------------------------------------------------- http
+static char host[128], port[8] = "80";
+
+static int parse_url(const char *u) {
+  if (strncmp(u, "http://", 7)) return -1;
+  u += 7;
+  const char *end = strchr(u, '/');
+  size_t n = end ? (size_t)(end - u) : strlen(u);
+  if (n == 0 || n >= sizeof host) return -1;
+  memcpy(host, u, n);
+  host[n] = 0;
+  char *c = strchr(host, ':');
+  if (c) {
+    *c = 0;
+    snprintf(port, sizeof port, "%s", c + 1);
+  }
+  return 0;
+}
+
+// GET path; returns body (malloc'd) and its length, or NULL.
+static uint8_t *http_get(const char *path, size_t *outlen) {
+  struct addrinfo hints = {.ai_family = AF_INET, .ai_socktype = SOCK_STREAM}, *ai = NULL;
+  int e = getaddrinfo(host, port, &hints, &ai);
+  if (e) return logf_("dns %s: %s", host, gai_strerror(e)), NULL;
+  int s = socket(AF_INET, SOCK_STREAM, 0);
+  struct timeval tv = {15, 0};
+  setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+  setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+  if (connect(s, ai->ai_addr, ai->ai_addrlen)) {
+    logf_("connect: %s", strerror(errno));
+    freeaddrinfo(ai);
+    close(s);
+    return NULL;
+  }
+  freeaddrinfo(ai);
+  char req[512];
+  int n = snprintf(req, sizeof req,
+                   "GET %s HTTP/1.0\r\nHost: %s\r\nUser-Agent: du3210-dash/1\r\nAccept: */*\r\nConnection: close\r\n\r\n",
+                   path, host);
+  if (write(s, req, n) != n) return logf_("send failed"), close(s), NULL;
+  size_t cap = 256 << 10, len = 0;
+  uint8_t *buf = malloc(cap);
+  for (;;) {
+    if (len == cap) {
+      if (cap >= MAX_BODY) break;
+      cap *= 2;
+      buf = realloc(buf, cap);
+    }
+    ssize_t r = read(s, buf + len, cap - len);
+    if (r <= 0) break;
+    len += r;
+  }
+  close(s);
+  uint8_t *hdr_end = memmem(buf, len, "\r\n\r\n", 4);
+  if (!hdr_end || len < 12 || memcmp(buf + 9, "200", 3)) {
+    logf_("http %s: bad response (%zu bytes) %.12s", path, len, (char *)buf);
+    free(buf);
+    return NULL;
+  }
+  size_t hl = hdr_end + 4 - buf;
+  int chunked = memmem(buf, hl, "chunked", 7) != NULL;
+  size_t blen = len - hl;
+  memmove(buf, buf + hl, blen);
+  if (chunked) {  // HTTP/1.0 shouldn't be chunked, but be safe
+    size_t r = 0, w = 0;
+    while (r < blen) {
+      unsigned long sz = strtoul((char *)buf + r, NULL, 16);
+      uint8_t *nl = memmem(buf + r, blen - r, "\r\n", 2);
+      if (!nl || sz == 0) break;
+      r = nl + 2 - buf;
+      if (r + sz > blen) break;
+      memmove(buf + w, buf + r, sz);
+      w += sz;
+      r += sz + 2;
+    }
+    blen = w;
+  }
+  *outlen = blen;
+  return buf;
+}
+
+// ---------------------------------------------------------------- tap layout
+#define MAXT 32
+static struct { int x, y, w, h; char page[24]; } taps[MAXT];
+static int ntaps;
+
+static void load_layout(void) {
+  size_t n;
+  char *b = (char *)http_get("/layout.txt", &n);
+  if (!b) return;
+  b = realloc(b, n + 1);
+  b[n] = 0;
+  int k = 0;
+  for (char *line = strtok(b, "\n"); line && k < MAXT; line = strtok(NULL, "\n"))
+    if (sscanf(line, "%d %d %d %d %23s", &taps[k].x, &taps[k].y, &taps[k].w, &taps[k].h, taps[k].page) == 5) k++;
+  if (k) ntaps = k;
+  logf_("layout: %d tap regions", ntaps);
+  free(b);
+}
+
+static const char *tap_page(int x, int y) {
+  for (int i = 0; i < ntaps; i++)
+    if (x >= taps[i].x && x < taps[i].x + taps[i].w && y >= taps[i].y && y < taps[i].y + taps[i].h)
+      return taps[i].page;
+  return NULL;
+}
+
+// ---------------------------------------------------------------- touch
+static struct {
+  int fd, xmin, xmax, ymin, ymax, swap, invx, invy, x, y, down;
+} ts = {.fd = -1};
+
+static void touch_open(void) {
+  for (int i = 0; i < 12; i++) {
+    char p[32], name[96] = "";
+    snprintf(p, sizeof p, "/dev/input/event%d", i);
+    int fd = open(p, O_RDONLY | O_NONBLOCK);
+    if (fd < 0) continue;
+    ioctl(fd, EVIOCGNAME(sizeof name), name);
+    struct input_absinfo ax, ay;
+    int mt = !ioctl(fd, EVIOCGABS(ABS_MT_POSITION_X), &ax) && ax.maximum > 0;
+    if (!mt && !(!ioctl(fd, EVIOCGABS(ABS_X), &ax) && ax.maximum > 0)) {
+      close(fd);
+      continue;
+    }
+    ioctl(fd, EVIOCGABS(mt ? ABS_MT_POSITION_Y : ABS_Y), &ay);
+    ts.fd = fd;
+    ts.xmin = ax.minimum, ts.xmax = ax.maximum, ts.ymin = ay.minimum, ts.ymax = ay.maximum;
+    logf_("touch %s \"%s\" x %d..%d y %d..%d", p, name, ts.xmin, ts.xmax, ts.ymin, ts.ymax);
+    const char *o = getenv("DASH_TOUCH");
+    if (o) ts.swap = !!strstr(o, "swap"), ts.invx = !!strstr(o, "invx"), ts.invy = !!strstr(o, "invy");
+    else ts.swap = (ts.xmax - ts.xmin) < (ts.ymax - ts.ymin);  // portrait-native panel
+    return;
+  }
+  logf_("no touchscreen found");
+}
+
+// Returns 1 and sets *lx,*ly (logical coords) when a tap is released.
+static int touch_read(int *lx, int *ly) {
+  struct input_event ev[32];
+  ssize_t n = read(ts.fd, ev, sizeof ev);
+  int tapped = 0;
+  for (int i = 0; i < n / (ssize_t)sizeof ev[0]; i++) {
+    struct input_event *e = &ev[i];
+    if (e->type == EV_ABS) {
+      if (e->code == ABS_MT_POSITION_X || e->code == ABS_X) ts.x = e->value;
+      else if (e->code == ABS_MT_POSITION_Y || e->code == ABS_Y) ts.y = e->value;
+      else if (e->code == ABS_MT_TRACKING_ID) {
+        if (e->value < 0 && ts.down) tapped = 1, ts.down = 0;
+        else if (e->value >= 0) ts.down = 1;
+      }
+    } else if (e->type == EV_KEY && e->code == BTN_TOUCH) {
+      if (e->value) ts.down = 1;
+      else if (ts.down) tapped = 1, ts.down = 0;
+    }
+  }
+  if (!tapped) return 0;
+  double fx = (double)(ts.x - ts.xmin) / (ts.xmax - ts.xmin + 1);
+  double fy = (double)(ts.y - ts.ymin) / (ts.ymax - ts.ymin + 1);
+  if (ts.swap) { double t = fx; fx = fy; fy = t; }
+  if (ts.invx) fx = 1 - fx;
+  if (ts.invy) fy = 1 - fy;
+  *lx = (int)(fx * LW), *ly = (int)(fy * LH);
+  logf_("tap raw %d,%d -> %d,%d", ts.x, ts.y, *lx, *ly);
+  return 1;
+}
+
+// ---------------------------------------------------------------- SD firmware update
+// Same gate as the stock updater: board/patch_/custom must match the installed
+// /etc/img_config.cfg and version must be newer. Then set the misc flag the stock
+// app sets (STATE_RECOVERY) and reboot; ota_update takes it from there.
+static int cfg_get(const char *text, const char *key, char *out, size_t n) {
+  size_t kl = strlen(key);
+  for (const char *p = text; p && *p; p = strchr(p, '\n') ? strchr(p, '\n') + 1 : NULL) {
+    if (!strncmp(p, key, kl) && p[kl] == '=') {
+      const char *v = p + kl + 1, *e = strchr(v, '\n');
+      size_t l = e ? (size_t)(e - v) : strlen(v);
+      if (l >= n) l = n - 1;
+      memcpy(out, v, l);
+      out[l] = 0;
+      while (l && (out[l - 1] == '\r' || out[l - 1] == ' ')) out[--l] = 0;
+      return 0;
+    }
+  }
+  out[0] = 0;
+  return -1;
+}
+
+static int img_cfg(const char *path, char *out, size_t n) {
+  int fd = open(path, O_RDONLY);
+  if (fd < 0) return -1;
+  uint8_t h[0x40];
+  int ok = -1;
+  if (pread(fd, h, sizeof h, 0) == sizeof h && !memcmp(h, "IMAGEWTY", 8)) {
+    uint32_t cnt;
+    memcpy(&cnt, h + 0x3C, 4);
+    for (uint32_t i = 0; i < cnt && i < 128; i++) {
+      uint8_t e[0x400];
+      if (pread(fd, e, sizeof e, 0x400 + (off_t)i * 0x400) != sizeof e) break;
+      if (memcmp(e + 16, "IMAGE_CFG_FEX000", 16)) continue;
+      uint32_t len, off;
+      memcpy(&len, e + 0x12C, 4);
+      memcpy(&off, e + 0x134, 4);
+      if (len == 0 || len >= n) break;
+      if (pread(fd, out, len, off) == (ssize_t)len) out[len] = 0, ok = 0;
+      break;
+    }
+  }
+  close(fd);
+  return ok;
+}
+
+static void sd_check(const char *mnt) {
+  static double last;
+  if (now_s() - last < 15) return;
+  last = now_s();
+  DIR *d = opendir(mnt);
+  if (!d) return;
+  char cur[1024] = "";
+  int cfd = open("/etc/img_config.cfg", O_RDONLY);
+  if (cfd >= 0) {
+    ssize_t r = read(cfd, cur, sizeof cur - 1);
+    cur[r > 0 ? r : 0] = 0;
+    close(cfd);
+  }
+  char cb[128], cp[128], cc[128], cv[32];
+  cfg_get(cur, "board", cb, sizeof cb), cfg_get(cur, "patch_", cp, sizeof cp);
+  cfg_get(cur, "custom", cc, sizeof cc), cfg_get(cur, "version", cv, sizeof cv);
+  char tried[32] = "";
+  int tfd = open("/etc/dash/update_tried", O_RDONLY);
+  if (tfd >= 0) {
+    ssize_t r = read(tfd, tried, sizeof tried - 1);
+    tried[r > 0 ? r : 0] = 0;
+    close(tfd);
+  }
+  struct dirent *de;
+  while ((de = readdir(d))) {
+    size_t l = strlen(de->d_name);
+    if (de->d_name[0] == '.' || l < 5 || strcasecmp(de->d_name + l - 4, ".img")) continue;
+    char path[512], text[1024], b[128], p[128], c[128], v[32];
+    snprintf(path, sizeof path, "%s/%s", mnt, de->d_name);
+    if (img_cfg(path, text, sizeof text)) continue;
+    cfg_get(text, "board", b, sizeof b), cfg_get(text, "patch_", p, sizeof p);
+    cfg_get(text, "custom", c, sizeof c), cfg_get(text, "version", v, sizeof v);
+    if (strcmp(b, cb) || strcmp(p, cp) || strcmp(c, cc)) {
+      logf_("sd: %s is for another board, ignored", de->d_name);
+      continue;
+    }
+    if (strtoull(v, NULL, 10) <= strtoull(cv, NULL, 10)) continue;
+    if (!strcmp(v, tried)) continue;  // already tried once; don't reboot-loop
+    logf_("sd: %s version %s > installed %s: starting update", de->d_name, v, cv);
+    tfd = open("/etc/dash/update_tried", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (tfd >= 0) write(tfd, v, strlen(v)), close(tfd);
+    fill(0, 0, LW, LH, 11, 17, 32);
+    fill(LW / 2 - 300, LH / 2 - 6, 600, 12, 56, 189, 248);  // "updating" bar
+    sync();
+    if (system("/bin/misc_rw -s STATE_RECOVERY") == 0) {
+      sync();
+      system("reboot -f");
+    } else {
+      logf_("sd: misc_rw failed");
+    }
+    break;
+  }
+  closedir(d);
+}
+
+// ---------------------------------------------------------------- main
+int main(int argc, char **argv) {
+  signal(SIGPIPE, SIG_IGN);
+  setvbuf(stderr, NULL, _IOLBF, 0);
+  if (argc > 1 && !strcmp(argv[1], "--info")) {  // diagnostics only: framebuffer + touch, no drawing
+    if (fb_open()) return 1;
+    touch_open();
+    return 0;
+  }
+  const char *url = getenv("DASH_URL");
+  if (!url || parse_url(url)) return logf_("DASH_URL must be http://host[:port]"), 2;
+  int refresh = getenv("DASH_REFRESH") ? atoi(getenv("DASH_REFRESH")) : 30;
+  if (refresh < 5) refresh = 5;
+  const char *sd = getenv("DASH_SD") ? getenv("DASH_SD") : "/mnt/extsd";
+  if (fb_open()) return 1;
+  touch_open();
+
+  char page[24] = "weather";
+  int bad = 0, shown = 0;
+  double next = 0, layout_at = 0;
+  for (;;) {
+    double t = now_s();
+    if (t >= layout_at) load_layout(), layout_at = t + (ntaps ? 600 : 30);
+    if (t >= next) {
+      char path[64];
+      snprintf(path, sizeof path, "/?page=%s", page);
+      size_t n = 0;
+      uint8_t *png = http_get(path, &n);
+      int w, h, c;
+      uint8_t *img = png ? stbi_load_from_memory(png, (int)n, &w, &h, &c, 4) : NULL;
+      if (img) {
+        blit_rgba(img, w > LW ? LW : w, h > LH ? LH : h);
+        stbi_image_free(img);
+        bad = 0, shown = 1;
+      } else {
+        if (png) logf_("png decode failed (%zu bytes)", n);
+        if (!shown) fill(0, 0, LW, LH, 11, 17, 32);
+        bad = 1;
+      }
+      free(png);
+      status_dot(bad);
+      next = now_s() + (bad ? 10 : refresh);
+    }
+    sd_check(sd);
+    int wait_ms = (int)((next - now_s()) * 1000);
+    if (wait_ms < 0) wait_ms = 0;
+    if (wait_ms > 5000) wait_ms = 5000;  // wake regularly for the SD check
+    struct pollfd p = {.fd = ts.fd, .events = POLLIN};
+    if (ts.fd >= 0 && poll(&p, 1, wait_ms) > 0) {
+      int x, y;
+      if (touch_read(&x, &y)) {
+        const char *pg = tap_page(x, y);
+        if (pg && strcmp(pg, page)) {
+          snprintf(page, sizeof page, "%s", pg);
+          next = 0;
+        }
+      }
+    } else if (ts.fd < 0) {
+      usleep(wait_ms * 1000);
+    }
+  }
+}

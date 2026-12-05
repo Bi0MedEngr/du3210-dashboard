@@ -2,7 +2,7 @@ import { initWasm, Resvg } from "@resvg/resvg-wasm";
 import resvgWasm from "@resvg/resvg-wasm/index_bg.wasm";
 import regularTtf from "../../fonts/DejaVuSans.ttf";
 import boldTtf from "../../fonts/DejaVuSans-Bold.ttf";
-import { renderSVG, PAGES } from "../../dashboard.mjs";
+import { renderSVG, PAGES, tapTargets } from "../../dashboard.mjs";
 import { resolveConfig, getWeather, buildData, SAMPLE, radarUrl, buildClaude } from "../../data.mjs";
 
 const REG = new Uint8Array(regularTtf);
@@ -44,6 +44,7 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     if (url.pathname === "/health") return new Response("ok");
+    if (url.pathname === "/layout.txt") return new Response(tapTargets(), { headers: { "content-type": "text/plain", "cache-control": "no-store" } });
 
     const cfg = resolveConfig(url.search);
     if (url.pathname === "/claude.json") {

@@ -1,0 +1,4 @@
+out/
+test/host_test
+test/*.ppm
+test/*.png

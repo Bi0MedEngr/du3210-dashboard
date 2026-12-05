@@ -233,9 +233,21 @@ function miniGauge(c, cy) {
   return `<g data-page="claude" style="cursor:pointer">${one(c.five, RAIL_W / 2 - 32, "5H")}${one(c.week, RAIL_W / 2 + 32, "7D")}</g>`;
 }
 
+const railTop = () => (PAGES.length > 4 ? 76 : 96);
+const railSlotH = () => Math.min(128, Math.floor((H - railTop() - 8) / PAGES.length));
+
+// Touch regions for the device client, as text lines "x y w h pageId".
+// The device reads this from the Worker (/layout.txt), so moving the rail never needs a reflash.
+export function tapTargets() {
+  const top = railTop(), slotH = railSlotH();
+  const rows = [[0, 0, RAIL_W, top, "claude"]];
+  PAGES.forEach((p, i) => rows.push([0, top + i * slotH, RAIL_W, i === PAGES.length - 1 ? H - (top + i * slotH) : slotH, p.id]));
+  return rows.map((r) => r.join(" ")).join("\n") + "\n";
+}
+
 function rail(active, claude) {
-  const top = PAGES.length > 4 ? 76 : 96;
-  const slotH = Math.min(128, Math.floor((H - top - 8) / PAGES.length));
+  const top = railTop();
+  const slotH = railSlotH();
   const iconS = Math.min(60, slotH - 52);
   const items = PAGES.map((p, i) => {
     const on = p.id === active;

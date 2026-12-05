@@ -1,0 +1,3 @@
+# Sourced by the stock /etc/init.d/S12app in place of starting sdvcam
+# (the watchdog switch is already off at this point). Keep it short.
+/etc/dash/run.sh </dev/null >/tmp/dash.log 2>&1 &
