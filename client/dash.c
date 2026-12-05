@@ -394,7 +394,11 @@ static void sd_check(const char *mnt) {
   struct dirent *de;
   while ((de = readdir(d))) {
     size_t l = strlen(de->d_name);
-    if (de->d_name[0] == '.' || l < 5 || strcasecmp(de->d_name + l - 4, ".img")) continue;
+    if (de->d_name[0] == '.' || l < 5 || l > 100 || strcasecmp(de->d_name + l - 4, ".img")) continue;
+    if (strspn(de->d_name, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-") != l) {
+      logf_("sd: %s: unsupported characters in the file name, ignored", de->d_name);
+      continue;
+    }
     char path[512], text[1024], b[128], p[128], c[128], v[32];
     snprintf(path, sizeof path, "%s/%s", mnt, de->d_name);
     if (img_cfg(path, text, sizeof text)) continue;
@@ -413,7 +417,11 @@ static void sd_check(const char *mnt) {
     fill(LW / 2 - 300, LH / 2 - 6, 600, 12, 56, 189, 248);  // "updating" bar
     present();
     sync();
-    if (system("/bin/misc_rw -s STATE_RECOVERY") == 0) {
+    // ota_update opens /mnt/extsd/<imgName> from misc, and treats the misc "version"
+    // field as an expected md5 when it is non-empty, so set the name and clear that field.
+    char cmd[400];
+    snprintf(cmd, sizeof cmd, "/bin/misc_rw -s STATE_RECOVERY -v '' -i '%s'", de->d_name);
+    if (system(cmd) == 0) {
       sync();
       system("reboot -f");
     } else {
