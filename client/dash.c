@@ -134,6 +134,23 @@ static void fill(int x0, int y0, int w, int h, uint8_t r, uint8_t g, uint8_t b) 
     for (int x = x0; x < x0 + w; x++) plot(x, y, p);
 }
 
+// Hand the finished frame to the display. With disp_rotation_used=1 (the panel is a
+// 600x1600 portrait MIPI panel) the sunxi fb driver rotates into the scan-out buffer
+// on pan_display, so a pan is required after every frame. DASH_PRESENT: pan (default),
+// put (FBIOPUT_VSCREENINFO with FB_ACTIVATE_FORCE), both, none.
+static void present(void) {
+  const char *m = getenv("DASH_PRESENT");
+  if (!m) m = "pan";
+  struct fb_var_screeninfo v = fb.v;
+  v.xoffset = v.yoffset = 0;
+  if (!strcmp(m, "pan") || !strcmp(m, "both"))
+    if (ioctl(fb.fd, FBIOPAN_DISPLAY, &v)) logf_("pan: %s", strerror(errno));
+  if (!strcmp(m, "put") || !strcmp(m, "both")) {
+    v.activate = FB_ACTIVATE_NOW | FB_ACTIVATE_FORCE;
+    if (ioctl(fb.fd, FBIOPUT_VSCREENINFO, &v)) logf_("put: %s", strerror(errno));
+  }
+}
+
 // Small status dot in the top-left corner (inside the rail): amber = fetch failing.
 static void status_dot(int bad) {
   if (bad) fill(8, 8, 14, 14, 245, 158, 11);
@@ -394,6 +411,7 @@ static void sd_check(const char *mnt) {
     if (tfd >= 0) write(tfd, v, strlen(v)), close(tfd);
     fill(0, 0, LW, LH, 11, 17, 32);
     fill(LW / 2 - 300, LH / 2 - 6, 600, 12, 56, 189, 248);  // "updating" bar
+    present();
     sync();
     if (system("/bin/misc_rw -s STATE_RECOVERY") == 0) {
       sync();
@@ -447,6 +465,7 @@ int main(int argc, char **argv) {
       }
       free(png);
       status_dot(bad);
+      present();
       next = now_s() + (bad ? 10 : refresh);
     }
     sd_check(sd);
