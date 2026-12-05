@@ -66,6 +66,14 @@ static struct {
   size_t len;
 } fb;
 
+// Allwinner sunxi fb ioctls, as used by the stock app.
+#define FBIO_CACHE_SYNC 0x4630
+#define FBIO_ENABLE_CACHE 0x4631
+static int stock_present(void) {
+  const char *m = getenv("DASH_PRESENT");
+  return !m || !strcmp(m, "stock");
+}
+
 static int fb_open(void) {
   fb.fd = open("/dev/fb0", O_RDWR);
   if (fb.fd < 0) return logf_("open /dev/fb0: %s", strerror(errno)), -1;
@@ -77,6 +85,10 @@ static int fb_open(void) {
         fb.v.green.offset, fb.v.green.length, fb.v.blue.offset, fb.v.blue.length,
         fb.v.transp.offset, fb.v.transp.length);
   fb.len = fb.f.smem_len;
+  if (stock_present()) {  // as the stock app does before mapping
+    unsigned long on[2] = {1, 0};
+    if (ioctl(fb.fd, FBIO_ENABLE_CACHE, on)) logf_("FBIO_ENABLE_CACHE: %s", strerror(errno));
+  }
   fb.mem = mmap(NULL, fb.len, PROT_READ | PROT_WRITE, MAP_SHARED, fb.fd, 0);
   if (fb.mem == MAP_FAILED) return logf_("fb mmap: %s", strerror(errno)), -1;
   ioctl(fb.fd, FBIOBLANK, FB_BLANK_UNBLANK);
@@ -134,14 +146,22 @@ static void fill(int x0, int y0, int w, int h, uint8_t r, uint8_t g, uint8_t b) 
     for (int x = x0; x < x0 + w; x++) plot(x, y, p);
 }
 
-// Hand the finished frame to the display. With disp_rotation_used=1 (the panel is a
-// 600x1600 portrait MIPI panel) the sunxi fb driver rotates into the scan-out buffer
-// on pan_display, so a pan is required after every frame. DASH_PRESENT: pan (default),
-// put (FBIOPUT_VSCREENINFO with FB_ACTIVATE_FORCE), both, none.
+// Hand the finished frame to the display. The panel is a 600x1600 portrait MIPI panel
+// and the kernel's disp rotation_sw turns the 1600x600 fb into it, but only for a
+// region marked dirty. The stock app (sdvcam's sunxifb flush) marks it with
+// FBIO_CACHE_SYNC {address, length} and then pans with the unmodified var info; a pan
+// alone shows the fb memory unrotated in the rotated geometry (the striped picture).
+// DASH_PRESENT: stock (default), pan, put, both, none.
 static void present(void) {
   const char *m = getenv("DASH_PRESENT");
-  if (!m) m = "pan";
+  if (!m) m = "stock";
   struct fb_var_screeninfo v = fb.v;
+  if (!strcmp(m, "stock")) {
+    unsigned long sync[2] = {(unsigned long)fb.mem, (unsigned long)fb.v.yres * fb.f.line_length};
+    if (ioctl(fb.fd, FBIO_CACHE_SYNC, sync)) logf_("FBIO_CACHE_SYNC: %s", strerror(errno));
+    if (ioctl(fb.fd, FBIOPAN_DISPLAY, &v)) logf_("pan: %s", strerror(errno));
+    return;
+  }
   v.xoffset = v.yoffset = 0;
   if (!strcmp(m, "pan") || !strcmp(m, "both"))
     if (ioctl(fb.fd, FBIOPAN_DISPLAY, &v)) logf_("pan: %s", strerror(errno));
