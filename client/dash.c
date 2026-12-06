@@ -9,6 +9,7 @@
 //   DASH_TOUCH    "swap", "invx", "invy" (comma list) to fix touch orientation
 //   DASH_SD       SD mount point for firmware updates (default /mnt/extsd)
 //   DASH_RADAR_MS minimum ms per radar frame (default 300); the newest frame holds 2 s
+//   DASH_RADAR_DARK 0 to keep the NWS light base map (default 1: dark)
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
@@ -537,6 +538,28 @@ static void radar_tables(int *i0, int *w8, int dst, int src_off, int src_len, in
   }
 }
 
+// Dark base map: the NWS map is white land, light-blue water, gray county lines, black
+// labels/borders and red highways; none of those are reflectivity colors. Grays are
+// remapped light<->dark onto the dashboard's palette, water to navy, highways a touch
+// brighter; everything else (the echoes) is left alone.
+static void radar_darken(uint8_t *px, size_t n) {
+  static const int land[3] = {24, 32, 48}, ink[3] = {168, 182, 206}, water[3] = {14, 30, 56};
+  for (size_t i = 0; i < n; i++, px += 4) {
+    int r = px[0], g = px[1], b = px[2];
+    int mx = r > g ? (r > b ? r : b) : (g > b ? g : b), mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
+    if (mx - mn <= 14) {  // gray: land, county lines, labels, borders
+      int t = ((mx + mn) / 2 - 11) * 256 / 243;
+      if (t < 0) t = 0;
+      if (t > 256) t = 256;
+      for (int k = 0; k < 3; k++) px[k] = (uint8_t)((ink[k] * (256 - t) + land[k] * t) >> 8);
+    } else if (r >= 180 && r <= 210 && g >= 222 && b >= 228) {  // water
+      for (int k = 0; k < 3; k++) px[k] = (uint8_t)water[k];
+    } else if (r >= 140 && g <= 60 && b <= 60) {  // highways
+      px[0] = 214, px[1] = 72, px[2] = 72;
+    }
+  }
+}
+
 static void radar_load(void) {
   rad.loaded_at = now_s();
   size_t n;
@@ -559,6 +582,9 @@ static void radar_load(void) {
     stbi_image_free(fr), free(delay);
     return;
   }
+  if (!getenv("DASH_RADAR_DARK") || atoi(getenv("DASH_RADAR_DARK")))
+    for (int i = 0; i < z; i++)  // only the map crop; the timestamp box keeps its colors
+      radar_darken(fr + ((size_t)i * w * h + (size_t)g[5] * w) * 4, (size_t)g[7] * w);
   radar_free();
   memcpy(rad.g, g, sizeof g);
   rad.frames = fr, rad.delay = delay, rad.n = z, rad.w = w, rad.h = h;
