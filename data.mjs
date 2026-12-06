@@ -12,6 +12,7 @@ export function resolveConfig(search = "") {
 }
 
 export const radarUrl = (station) => `https://radar.weather.gov/ridge/standard/${station}_0.gif`;
+export const radarLoopUrl = (station) => `https://radar.weather.gov/ridge/standard/${station}_loop.gif`;
 
 export function clock(now, tz) {
   const p = new Intl.DateTimeFormat("en-US", { timeZone: tz, hour: "numeric", minute: "2-digit", hour12: true }).formatToParts(now);

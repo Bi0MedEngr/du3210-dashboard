@@ -165,25 +165,36 @@ function pageClock(d, a) {
     }).join("")}`;
 }
 
+// Radar: the top two-thirds of the NWS 600x550 RIDGE map (below its header), stretched to
+// the full height next to the rail, plus the NWS frame timestamp copied 1:1 into the
+// corner. The device client animates the loop GIF into the same box (see /radar.txt).
+export const RADAR = {
+  dx: RAIL_W, dy: 0, dw: 1080, dh: H,   // destination on the page
+  sx: 0, sy: 24, sw: 600, sh: 333,      // source crop of the 600x550 NWS image
+  tx: 336, ty: 526, tw: 264, th: 24,    // NWS timestamp box in the source
+};
+RADAR.tdx = RADAR.dx + RADAR.dw - RADAR.tw - 12;
+RADAR.tdy = RADAR.dy + RADAR.dh - RADAR.th - 12;
+export const radarGeometry = () => ["dx", "dy", "dw", "dh", "sx", "sy", "sw", "sh", "tx", "ty", "tw", "th", "tdx", "tdy"].map((k) => RADAR[k]).join(" ") + "\n";
+
 function pageRadar(d, a) {
-  const m = 24, imgH = H - m * 2, imgW = Math.round(imgH * 600 / 550);
-  const ix = a.x + m, iy = m;
+  const R = RADAR;
   const [label] = wmo(d.current.code);
-  const px = ix + imgW + 36;
+  const px = R.dx + R.dw + 36;
   const img = d.radarHref
-    ? `<clipPath id="rc"><rect x="${ix}" y="${iy}" width="${imgW}" height="${imgH}" rx="20"/></clipPath>
-       <image x="${ix}" y="${iy}" width="${imgW}" height="${imgH}" preserveAspectRatio="xMidYMid slice" clip-path="url(#rc)" href="${d.radarHref}"/>
-       ${rrect(ix, iy, imgW, imgH, 20, `fill="none" stroke="${C.cardEdge}" stroke-width="2"`)}`
-    : `${rrect(ix, iy, imgW, imgH, 20, `fill="${C.card}" stroke="${C.cardEdge}" stroke-width="2"`)}
-       <text x="${ix + imgW / 2}" y="${iy + imgH / 2}" text-anchor="middle" font-size="26" fill="${C.faint}">radar unavailable</text>`;
+    ? `<defs><image id="rimg" x="0" y="0" width="600" height="550" href="${d.radarHref}"/></defs>
+       <svg x="${R.dx}" y="${R.dy}" width="${R.dw}" height="${R.dh}" viewBox="${R.sx} ${R.sy} ${R.sw} ${R.sh}" preserveAspectRatio="none"><use href="#rimg"/></svg>
+       <svg x="${R.tdx}" y="${R.tdy}" width="${R.tw}" height="${R.th}" viewBox="${R.tx} ${R.ty} ${R.tw} ${R.th}"><use href="#rimg"/></svg>`
+    : `<rect x="${R.dx}" y="${R.dy}" width="${R.dw}" height="${R.dh}" fill="${C.card}"/>
+       <text x="${R.dx + R.dw / 2}" y="${R.dy + R.dh / 2}" text-anchor="middle" font-size="26" fill="${C.faint}">radar unavailable</text>`;
   return `
     ${img}
-    <text x="${px}" y="150" font-size="30" font-weight="700" fill="${C.sub}" letter-spacing="2">RADAR</text>
-    <text x="${px}" y="196" font-size="24" fill="${C.faint}">${esc(d.radarStation || "")} · base reflectivity</text>
-    <text x="${px}" y="320" font-size="150" font-weight="800" fill="${C.ink}">${d.current.temp}<tspan font-size="70" dy="-60" fill="${C.sub}">°</tspan></text>
-    <text x="${px}" y="372" font-size="34" font-weight="600" fill="${C.ink}">${esc(label)}</text>
+    <text x="${px}" y="70" font-size="26" font-weight="700" fill="${C.sub}" letter-spacing="2">RADAR</text>
+    <text x="${px}" y="104" font-size="20" fill="${C.faint}">${esc(d.radarStation || "")} · reflectivity</text>
+    <text x="${px - 4}" y="250" font-size="128" font-weight="800" fill="${C.ink}">${d.current.temp}<tspan font-size="60" dy="-54" fill="${C.sub}">°</tspan></text>
+    <text x="${px}" y="300" font-size="30" font-weight="600" fill="${C.ink}">${esc(label)}</text>
     ${[["Feels", `${d.current.feels}°`], ["Humidity", `${d.current.hum}%`], ["Wind", `${d.current.wind} mph`]]
-      .map(([k, v], i) => { const x = px + i * 210; return `<text x="${x}" y="446" font-size="21" fill="${C.faint}">${esc(k)}</text><text x="${x}" y="480" font-size="32" font-weight="700" fill="${C.ink}">${esc(v)}</text>`; }).join("")}`;
+      .map(([k, v], i) => { const y = 372 + i * 72; return `<text x="${px}" y="${y}" font-size="20" fill="${C.faint}">${esc(k)}</text><text x="${px}" y="${y + 32}" font-size="30" font-weight="700" fill="${C.ink}">${esc(v)}</text>`; }).join("")}`;
 }
 
 const LEVEL = { ok: "#4cd97b", warn: "#ffc83d", bad: "#ff5a5a" };
@@ -229,7 +240,7 @@ function pageClaude(d, a) {
 export const PAGES = [
   { id: "weather", label: "Weather", nav: "weather", render: pageWeather },
   { id: "hourly", label: "Hourly", nav: "hourly", render: pageHourly },
-  { id: "radar", label: "Radar", nav: "radar", render: pageRadar },
+  { id: "radar", label: "Radar", nav: "radar", render: pageRadar, header: () => ({ left: "", right: "" }) },
   { id: "clock", label: "Clock", nav: "clock", render: pageClock },
   { id: "claude", label: "Claude", nav: "claude", render: pageClaude, header: (d) => ({ left: "CLAUDE CODE USAGE", right: d.claude && !d.claude.sample ? `updated ${ago(d.claude.age)}` : "" }) },
 ];

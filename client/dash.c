@@ -8,6 +8,7 @@
 //   DASH_ROTATE   0/90/180/270 to override the automatic framebuffer rotation
 //   DASH_TOUCH    "swap", "invx", "invy" (comma list) to fix touch orientation
 //   DASH_SD       SD mount point for firmware updates (default /mnt/extsd)
+//   DASH_RADAR_MS minimum ms per radar frame (default 300); the newest frame holds 2 s
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
@@ -31,6 +32,7 @@
 #include <unistd.h>
 
 #define STBI_ONLY_PNG
+#define STBI_ONLY_GIF
 #define STBI_NO_STDIO
 #define STB_IMAGE_IMPLEMENTATION
 #include "vendor/stb_image.h"
@@ -506,6 +508,108 @@ static void sd_check(const char *mnt) {
   closedir(d);
 }
 
+// ---------------------------------------------------------------- radar animation
+// On the radar page the Worker's PNG shows the newest frame; this plays the NWS loop
+// GIF (/radar.gif, passed through by the Worker) into the same box. /radar.txt gives
+// "dx dy dw dh sx sy sw sh tx ty tw th tdx tdy": crop sx,sy,sw,sh of the GIF is scaled
+// into dx,dy,dw,dh, and its timestamp box tx,ty,tw,th is copied 1:1 to tdx,tdy.
+static struct {
+  int g[14], n, cur, w, h;
+  uint8_t *frames;  // n full GIF frames, RGBA
+  int *delay;
+  double next, loaded_at;
+  int *x0, *wx, *y0, *wy;  // bilinear tables for the scaled crop
+} rad;
+
+static void radar_free(void) {
+  free(rad.frames), free(rad.delay), free(rad.x0), free(rad.wx), free(rad.y0), free(rad.wy);
+  rad.frames = NULL, rad.delay = NULL, rad.x0 = rad.wx = rad.y0 = rad.wy = NULL;
+  rad.n = 0;
+}
+
+static void radar_tables(int *i0, int *w8, int dst, int src_off, int src_len, int src_max) {
+  for (int d = 0; d < dst; d++) {
+    double f = src_off + (d + 0.5) * src_len / dst - 0.5;
+    if (f < 0) f = 0;
+    int i = (int)f;
+    if (i >= src_max - 1) i = src_max - 2, f = i + 1;
+    i0[d] = i, w8[d] = (int)((f - i) * 256 + 0.5);
+  }
+}
+
+static void radar_load(void) {
+  rad.loaded_at = now_s();
+  size_t n;
+  char *t = (char *)http_get("/radar.txt", &n);
+  if (!t) return;
+  t = realloc(t, n + 1);
+  t[n] = 0;
+  int g[14], k = sscanf(t, "%d %d %d %d %d %d %d %d %d %d %d %d %d %d", &g[0], &g[1], &g[2], &g[3], &g[4], &g[5],
+                        &g[6], &g[7], &g[8], &g[9], &g[10], &g[11], &g[12], &g[13]);
+  free(t);
+  if (k != 14 || g[2] <= 0 || g[3] <= 0 || g[6] <= 1 || g[7] <= 1) return logf_("radar.txt: bad geometry");
+  uint8_t *gif = http_get("/radar.gif", &n);
+  if (!gif) return;
+  int *delay = NULL, w, h, z, c;
+  uint8_t *fr = stbi_load_gif_from_memory(gif, (int)n, &delay, &w, &h, &z, &c, 4);
+  free(gif);
+  if (!fr || z < 1 || g[4] < 0 || g[5] < 0 || g[4] + g[6] > w || g[5] + g[7] > h ||
+      g[8] < 0 || g[9] < 0 || g[8] + g[10] > w || g[9] + g[11] > h) {
+    logf_("radar.gif: decode failed or geometry outside %dx%d", w, h);
+    stbi_image_free(fr), free(delay);
+    return;
+  }
+  radar_free();
+  memcpy(rad.g, g, sizeof g);
+  rad.frames = fr, rad.delay = delay, rad.n = z, rad.w = w, rad.h = h;
+  rad.x0 = malloc(g[2] * sizeof(int)), rad.wx = malloc(g[2] * sizeof(int));
+  rad.y0 = malloc(g[3] * sizeof(int)), rad.wy = malloc(g[3] * sizeof(int));
+  radar_tables(rad.x0, rad.wx, g[2], g[4], g[6], w);
+  radar_tables(rad.y0, rad.wy, g[3], g[5], g[7], h);
+  rad.cur = 0, rad.next = 0;
+  logf_("radar: %d frames %dx%d", z, w, h);
+}
+
+static void radar_paint(int i) {
+  const int *g = rad.g;
+  const uint8_t *f = rad.frames + (size_t)i * rad.w * rad.h * 4;
+  size_t stride = (size_t)rad.w * 4;
+  for (int y = 0; y < g[3]; y++) {
+    const uint8_t *r0 = f + rad.y0[y] * stride, *r1 = r0 + stride;
+    int wy = rad.wy[y];
+    for (int x = 0; x < g[2]; x++) {
+      const uint8_t *a = r0 + rad.x0[x] * 4, *b = r1 + rad.x0[x] * 4;
+      int wx = rad.wx[x], p[3];
+      for (int k = 0; k < 3; k++) {
+        int top = a[k] * (256 - wx) + a[k + 4] * wx, bot = b[k] * (256 - wx) + b[k + 4] * wx;
+        p[k] = (top * (256 - wy) + bot * wy) >> 16;
+      }
+      plot(g[0] + x, g[1] + y, pack(p[0], p[1], p[2]));
+    }
+  }
+  for (int y = 0; y < g[11]; y++) {
+    const uint8_t *s = f + (g[9] + y) * stride + g[8] * 4;
+    for (int x = 0; x < g[10]; x++, s += 4) plot(g[12] + x, g[13] + y, pack(s[0], s[1], s[2]));
+  }
+}
+
+// Draw the next frame when it is due; returns ms until the one after (or -1 if idle).
+static int radar_tick(void) {
+  if (!rad.n) return -1;
+  double t = now_s();
+  if (t >= rad.next) {
+    radar_paint(rad.cur);
+    present();
+    int min_ms = getenv("DASH_RADAR_MS") ? atoi(getenv("DASH_RADAR_MS")) : 300;
+    int ms = rad.delay ? rad.delay[rad.cur] : 0;
+    if (ms < min_ms) ms = min_ms;
+    if (rad.cur == rad.n - 1 && ms < 2000) ms = 2000;
+    rad.next = t + ms / 1000.0;
+    rad.cur = (rad.cur + 1) % rad.n;
+  }
+  return (int)((rad.next - now_s()) * 1000);
+}
+
 // ---------------------------------------------------------------- main
 int main(int argc, char **argv) {
   signal(SIGPIPE, SIG_IGN);
@@ -543,8 +647,11 @@ int main(int argc, char **argv) {
         img = png ? stbi_load_from_memory(png, (int)n, &w, &h, &c, 4) : NULL;
         if (png && !img) logf_("png decode failed (%zu bytes)", n);
       }
+      int on_radar = !strcmp(page, "radar");
+      if (on_radar && (!rad.n || now_s() - rad.loaded_at > 180)) radar_load();
       if (img) {
         blit_rgba(img, w > LW ? LW : w, h > LH ? LH : h);
+        if (on_radar && rad.n) radar_paint((rad.cur + rad.n - 1) % rad.n);  // no jump back to the PNG's frame
         stbi_image_free(img);
         bad = 0, shown = 1;
       } else {
@@ -560,12 +667,17 @@ int main(int argc, char **argv) {
     int wait_ms = (int)((next - now_s()) * 1000);
     if (wait_ms < 0) wait_ms = 0;
     if (wait_ms > 5000) wait_ms = 5000;  // wake regularly for the SD check
+    if (!strcmp(page, "radar")) {
+      int r = radar_tick();
+      if (r >= 0 && r < wait_ms) wait_ms = r < 0 ? 0 : r;
+    }
     struct pollfd p = {.fd = ts.fd, .events = POLLIN};
     if (ts.fd >= 0 && poll(&p, 1, wait_ms) > 0) {
       int x, y;
       if (touch_read(&x, &y)) {
         const char *pg = tap_page(x, y);
         if (pg && strcmp(pg, page)) {
+          if (!strcmp(page, "radar")) radar_free();  // ~12 MB; reloaded on the next visit
           snprintf(page, sizeof page, "%s", pg);
           next = 0;
         }

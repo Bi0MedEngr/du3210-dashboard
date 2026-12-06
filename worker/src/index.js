@@ -2,8 +2,8 @@ import { initWasm, Resvg } from "@resvg/resvg-wasm";
 import resvgWasm from "@resvg/resvg-wasm/index_bg.wasm";
 import regularTtf from "../../fonts/DejaVuSans.ttf";
 import boldTtf from "../../fonts/DejaVuSans-Bold.ttf";
-import { renderSVG, PAGES, tapTargets } from "../../dashboard.mjs";
-import { resolveConfig, getWeather, buildData, SAMPLE, radarUrl, buildClaude } from "../../data.mjs";
+import { renderSVG, PAGES, tapTargets, radarGeometry } from "../../dashboard.mjs";
+import { resolveConfig, getWeather, buildData, SAMPLE, radarUrl, radarLoopUrl, buildClaude } from "../../data.mjs";
 
 const REG = new Uint8Array(regularTtf);
 const BOLD = new Uint8Array(boldTtf);
@@ -52,6 +52,13 @@ export default {
     if (url.pathname === "/layout.txt") return new Response(tapTargets(), { headers: { "content-type": "text/plain", "cache-control": "no-store" } });
 
     const cfg = resolveConfig(url.search);
+    // Device radar animation: where to draw (/radar.txt) and the NWS loop itself, passed
+    // through untouched so the Worker spends no CPU on it.
+    if (url.pathname === "/radar.txt") return new Response(radarGeometry(), { headers: { "content-type": "text/plain", "cache-control": "no-store" } });
+    if (url.pathname === "/radar.gif") {
+      const r = await fetch(radarLoopUrl(cfg.radar), { cf: { cacheTtl: 120, cacheEverything: true } });
+      return new Response(r.body, { status: r.status, headers: { "content-type": "image/gif", "cache-control": "no-store" } });
+    }
     if (url.pathname === "/claude.json") {
       if (!keyOk(url, env)) return new Response("unauthorized\n", { status: 401, headers: { "access-control-allow-origin": "*" } });
       return Response.json(await claudeUsage(env, cfg), { headers: { "cache-control": "no-store", "access-control-allow-origin": "*" } });
