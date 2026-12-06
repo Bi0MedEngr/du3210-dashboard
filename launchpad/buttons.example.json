@@ -1,0 +1,17 @@
+{
+  "worker": "https://du3210-dashboard.YOU.workers.dev",
+  "key_file": "~/.config/du3210-launchpad/dash_key",
+  "port": 8765,
+  "name": "Mac mini",
+  "buttons": [
+    { "id": "finder",   "label": "Finder",       "icon": "folder",   "type": "open",        "value": "Finder" },
+    { "id": "work",     "label": "Documents",  "icon": "folder",   "type": "open",        "value": "~/Documents" },
+    { "id": "weather",  "label": "Forecast",     "icon": "link",     "type": "open",        "value": "https://forecast.weather.gov" },
+    { "id": "terminal", "label": "Terminal",     "icon": "terminal", "type": "open",        "value": "Terminal" },
+    { "id": "focus",    "label": "Focus on",     "icon": "moon",     "type": "shortcut",    "value": "Focus On" },
+    { "id": "mute",     "label": "Mute (Teams)", "icon": "mic",      "type": "keys",        "value": "cmd+shift+m" },
+    { "id": "lock",     "label": "Lock screen",  "icon": "lock",     "type": "keys",        "value": "ctrl+cmd+q" },
+    { "id": "sleep",    "label": "Displays off", "icon": "power",    "type": "shell",       "value": "pmset displaysleepnow" },
+    { "id": "hello",    "label": "Say hello",    "icon": "bolt",     "type": "applescript", "value": "say \"hello from the mirror\"" }
+  ]
+}

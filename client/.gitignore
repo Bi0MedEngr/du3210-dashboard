@@ -2,3 +2,5 @@ out/
 test/host_test
 test/*.ppm
 test/*.png
+test/list_test
+/out_*.ppm

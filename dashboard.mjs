@@ -88,6 +88,7 @@ function navIcon(key, x, y, s, col) {
     case "claude": return g(`<path d="M16 70 A36 36 0 1 1 84 70"/><path d="M50 64 L68 38"/><circle cx="50" cy="64" r="4"/>`);
     case "music": return g(`<path d="M38 74 V26 L80 18 V66"/><circle cx="28" cy="74" r="11"/><circle cx="70" cy="66" r="11"/>`);
     case "radar": return g(`<circle cx="50" cy="50" r="12"/><path d="M50 50 L50 14 A36 36 0 0 1 82 68" /><circle cx="50" cy="50" r="30" stroke-opacity="0.5"/>`);
+    case "launch": return g(`<rect x="18" y="18" width="26" height="26" rx="6"/><rect x="56" y="18" width="26" height="26" rx="6"/><rect x="18" y="56" width="26" height="26" rx="6"/><rect x="56" y="56" width="26" height="26" rx="6"/>`);
     default: return g(`<circle cx="50" cy="50" r="30"/>`);
   }
 }
@@ -220,12 +221,18 @@ export function radarLabelsSVG(labels, font) {
 }
 
 // ---- music (Spotify, see worker/src/spotify.js)
-const MUSIC = { artX: RAIL_W + 44, artY: 92, art: 448, colX: RAIL_W + 44 + 448 + 56 };
-MUSIC.colW = W - 44 - MUSIC.colX;
+// Player on the left, the playing playlist on the right. The device draws the list itself
+// (it scrolls under a finger) from 16-row tiles, into LIST.view, over the empty card here.
+const MUSIC = { artX: RAIL_W + 44, artY: 92, art: 330 };
+MUSIC.colX = MUSIC.artX + MUSIC.art + 36;
+export const LIST = { x: 1096, y: 92, w: 460, h: 464, rowH: 66, perTile: 16 };
+LIST.view = { x: LIST.x + 8, y: LIST.y + 62, w: LIST.w - 16, h: LIST.h - 70 };
+MUSIC.colW = LIST.x - 40 - MUSIC.colX;
+MUSIC.barX = MUSIC.artX, MUSIC.barW = LIST.x - 40 - MUSIC.artX;
 // Control buttons: [action, cx, cy, r]; tap rows in tapTargets(3).
 export function musicButtons() {
-  const cx = MUSIC.colX + MUSIC.colW / 2, cy = 470;
-  return [["prev", cx - 170, cy, 50], ["toggle", cx, cy, 66], ["next", cx + 170, cy, 50]];
+  const cx = MUSIC.colX + MUSIC.colW / 2, cy = 352;
+  return [["prev", cx - 140, cy, 44], ["toggle", cx, cy, 60], ["next", cx + 140, cy, 44]];
 }
 const fit = (text, size, width) => {  // rough truncation; no text metrics in SVG
   const max = Math.max(4, Math.floor(width / (size * 0.52)));
@@ -245,37 +252,175 @@ function musicButton(act, cx, cy, r, playing) {
     <g fill="${main ? C.bg0 : C.ink}">${glyph}</g>`;
 }
 
+// The list card: the playing playlist's tracks, or (d.listMode "playlists") the user's
+// playlists. The header is one tap target (LIST.head) that switches between the two.
+LIST.head = { x: LIST.x, y: LIST.y, w: LIST.w, h: 58 };
+function listCard(m, mode, plsOk) {
+  const L = LIST, pl = m && m.playlist, pls = mode === "playlists";
+  const note = pls ? (plsOk ? "" : "Re-link Spotify to list playlists (/spotify/login with the key).")
+    : !m || !m.linked || m.idle || m.error ? "Play a playlist, or pick one above."
+    : !pl ? "Not playing from a playlist."
+    : pl.none ? "Spotify only lists tracks of your own playlists." : "";
+  const title = pls ? "YOUR PLAYLISTS" : pl && !pl.none ? pl.name.toUpperCase() : "PLAYLIST";
+  const pillW = pls ? 96 : 138, px = L.x + L.w - 14 - pillW, py = L.y + 13;
+  const chev = pls
+    ? `<path d="M${px + 24} ${py + 9} l-7 7 l7 7" fill="none" stroke="${C.accent}" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>`
+    : `<path d="M${px + pillW - 24} ${py + 9} l7 7 l-7 7" fill="none" stroke="${C.accent}" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>`;
+  return `${rrect(L.x, L.y, L.w, L.h, 20, `fill="${C.card}" stroke="${C.cardEdge}" stroke-width="1.5"`)}
+    <text x="${L.x + 22}" y="${L.y + 38}" font-size="20" font-weight="700" fill="${C.sub}" letter-spacing="1">${esc(fit(title, 20, (L.w - pillW - 50) * 0.72))}</text>
+    ${rrect(px, py, pillW, 32, 16, `fill="${C.accentDim}"`)}${chev}
+    <text x="${pls ? px + pillW / 2 + 9 : px + pillW / 2 - 8}" y="${py + 22}" text-anchor="middle" font-size="17" font-weight="700" fill="${C.accent}">${pls ? "Back" : "Playlists"}</text>
+    <line x1="${L.x + 14}" y1="${L.y + 56}" x2="${L.x + L.w - 14}" y2="${L.y + 56}" stroke="${C.cardEdge}" stroke-width="1.5"/>
+    ${note ? `<text x="${L.x + L.w / 2}" y="${L.y + L.h / 2 + 20}" text-anchor="middle" font-size="18" fill="${C.faint}">${esc(fit(note, 18, L.w - 36))}</text>` : ""}`;
+}
+
+// One tile of list rows (perTile rows from index `start`), the width of LIST.view.
+// rows: [{title, sub, right, num}]; num shows the row number (tracks), else titles start left.
+export function listTileSVG(rows, start, font) {
+  const L = LIST, w = L.view.w, rh = L.rowH, h = rh * L.perTile, k = fontById(font).scale || 1;
+  const fs = (n) => Math.round(n * k * 10) / 10;
+  const body = rows.slice(start, start + L.perTile).map((t, j) => {
+    const y = j * rh, i = start + j, tx = t.num ? 62 : 22, tw = w - tx - (t.right ? 74 : 20);
+    return `${t.num ? `<text x="46" y="${y + 40}" text-anchor="end" font-size="${fs(15)}" fill="${C.faint}">${i + 1}</text>` : ""}
+      <text x="${tx}" y="${y + 29}" font-size="${fs(21)}" font-weight="700" fill="${t.off ? C.faint : C.ink}">${esc(fit(t.title, 21, tw))}</text>
+      <text x="${tx}" y="${y + 53}" font-size="${fs(16)}" fill="${t.hot ? C.accent : t.off ? C.faint : C.sub}">${esc(fit(t.sub, 16, tw))}</text>
+      ${t.right ? `<text x="${w - 14}" y="${y + 29}" text-anchor="end" font-size="${fs(16)}" fill="${C.faint}">${esc(t.right)}</text>` : ""}
+      <line x1="14" y1="${y + rh - 0.5}" x2="${w - 14}" y2="${y + rh - 0.5}" stroke="${C.cardEdge}" stroke-width="1"/>`;
+  }).join("");
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" font-family="${fontStack(font)}">
+  <rect width="${w}" height="${h}" fill="${C.card}"/>${body}</svg>`;
+}
+export const trackRows = (tracks) => tracks.map((t) => ({ title: t.name, sub: t.ok === false ? `${t.artist} \u00b7 unavailable` : t.artist, right: t.dur ? mmss(t.dur) : "", num: true, off: t.ok === false }));
+export const playlistTileRows = (rows) => rows.map((r) => ({ title: r.name, sub: r.sub, hot: r.recent }));
+export const LIST_COLORS = { card: C.card, hl: C.accent, bar: C.faint };
+
+// Progress bar and elapsed time. With d.clientProgress (np=1) the page leaves out the bar's fill
+// and the elapsed time, and the device draws them every second (digitsSVG gives it the digits).
+export const NP = { bar: { x: MUSIC.barX, y: 480, w: MUSIC.barW, h: 10 }, clock: { x: MUSIC.barX, y: 480 + 42 }, size: 21 };
+export const NP_COLORS = { fill: C.accent, paused: C.sub };
+const DIGITS = "0123456789:";
+// The digits sprite: one row, cell widths from digitCells (a colon is narrower); baseline 22 of 28.
+export function digitCells(font) {
+  const k = fontById(font).scale || 1, fs = NP.size * k;
+  return { h: 28, base: 22, w: [...DIGITS].map((c) => Math.ceil(fs * (c === ":" ? 0.34 : 0.62))), fs };
+}
+export function digitsSVG(font) {
+  const { h, base, w, fs } = digitCells(font);
+  let x = 0;
+  const cells = [...DIGITS].map((c, i) => {
+    const t = `<text x="${x + w[i] / 2}" y="${base}" text-anchor="middle" font-size="${fs}" fill="${C.faint}">${c}</text>`;
+    x += w[i];
+    return t;
+  }).join("");
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${x}" height="${h}" font-family="${fontStack(font)}">${cells}</svg>`;
+}
+
 function pageMusic(d) {
   const m = d.music, M = MUSIC;
+  const card = listCard(m, d.listMode, d.playlistsOk);
   const message = (title, sub) => `
     ${rrect(M.artX, M.artY, M.art, M.art, 24, `fill="${C.card}" stroke="${C.cardEdge}" stroke-width="1.5"`)}
-    ${navIcon("music", M.artX + M.art / 2 - 80, M.artY + M.art / 2 - 80, 160, C.faint)}
-    <text x="${M.colX}" y="230" font-size="48" font-weight="800" fill="${C.ink}">${esc(title)}</text>
-    <text x="${M.colX}" y="282" font-size="26" fill="${C.sub}">${esc(sub)}</text>`;
+    ${navIcon("music", M.artX + M.art / 2 - 60, M.artY + M.art / 2 - 60, 120, C.faint)}
+    <text x="${M.colX}" y="160" font-size="38" font-weight="800" fill="${C.ink}">${esc(fit(title, 38, M.colW))}</text>
+    <text x="${M.colX}" y="204" font-size="22" fill="${C.sub}">${esc(fit(sub, 22, M.colW))}</text>
+    ${card}`;
   if (!m || m.setup) return message("Spotify isn't set up", "Add the Spotify app secrets to the Worker.");
   if (!m.linked) return message("Spotify isn't linked", "Open /spotify/login on the dashboard's URL.");
   if (m.error) return message("Spotify didn't answer", `Error ${m.error}; trying again shortly.`);
   const buttons = musicButtons().map(([act, cx, cy, r]) => musicButton(act, cx, cy, r, m.playing)).join("");
   if (m.idle) return message("Nothing playing", "Start something on any Spotify device.") + buttons;
-  const p = m.duration ? Math.min(1, m.progress / m.duration) : 0;
+  const p = m.duration ? Math.min(1, m.progress / m.duration) : 0, by = NP.bar.y, live = !d.clientProgress;
   return `
     <clipPath id="art">${rrect(M.artX, M.artY, M.art, M.art, 24, "")}</clipPath>
     ${rrect(M.artX, M.artY, M.art, M.art, 24, `fill="${C.card}"`)}
-    ${m.artHref ? `<image x="${M.artX}" y="${M.artY}" width="${M.art}" height="${M.art}" preserveAspectRatio="xMidYMid slice" clip-path="url(#art)" href="${m.artHref}"/>` : navIcon("music", M.artX + M.art / 2 - 80, M.artY + M.art / 2 - 80, 160, C.faint)}
-    <text x="${M.colX}" y="176" font-size="56" font-weight="800" fill="${C.ink}">${esc(fit(m.track, 56, M.colW))}</text>
-    <text x="${M.colX}" y="230" font-size="34" font-weight="600" fill="${C.sub}">${esc(fit(m.artist, 34, M.colW))}</text>
-    <text x="${M.colX}" y="272" font-size="24" fill="${C.faint}">${esc(fit(m.album, 24, M.colW))}</text>
-    ${rrect(M.colX, 330, M.colW, 10, 5, `fill="${C.accentDim}"`)}
-    ${p > 0 ? rrect(M.colX, 330, Math.max(10, M.colW * p), 10, 5, `fill="${m.playing ? C.accent : C.sub}"`) : ""}
-    <text x="${M.colX}" y="374" font-size="21" fill="${C.faint}">${mmss(m.progress)}</text>
-    <text x="${M.colX + M.colW}" y="374" text-anchor="end" font-size="21" fill="${C.faint}">${mmss(m.duration)}</text>
-    ${buttons}`;
+    ${m.artHref ? `<image x="${M.artX}" y="${M.artY}" width="${M.art}" height="${M.art}" preserveAspectRatio="xMidYMid slice" clip-path="url(#art)" href="${m.artHref}"/>` : navIcon("music", M.artX + M.art / 2 - 60, M.artY + M.art / 2 - 60, 120, C.faint)}
+    <text x="${M.colX}" y="140" font-size="38" font-weight="800" fill="${C.ink}">${esc(fit(m.track, 38, M.colW))}</text>
+    <text x="${M.colX}" y="184" font-size="27" font-weight="600" fill="${C.sub}">${esc(fit(m.artist, 27, M.colW))}</text>
+    <text x="${M.colX}" y="220" font-size="21" fill="${C.faint}">${esc(fit(m.album, 21, M.colW))}</text>
+    ${rrect(M.barX, by, M.barW, 10, 5, `fill="${C.accentDim}"`)}
+    ${live && p > 0 ? rrect(M.barX, by, Math.max(10, M.barW * p), 10, 5, `fill="${m.playing ? C.accent : C.sub}"`) : ""}
+    ${live ? `<text x="${M.barX}" y="${by + 42}" font-size="21" fill="${C.faint}">${mmss(m.progress)}</text>` : ""}
+    <text x="${M.barX + M.barW}" y="${by + 42}" text-anchor="end" font-size="21" fill="${C.faint}">${mmss(m.duration)}</text>
+    ${buttons}${card}`;
+}
+
+// ---- launch pad (buttons that run on a Mac; see launchpad/launchpad.py)
+// The Mac's helper registers its buttons with the Worker; the device sends taps straight to it.
+// A home-screen grid: 10 across, 4 down; each cell is one tap target (an icon with its label below).
+export const LAUNCH = { x: RAIL_W + 44, y: 88, w: W - RAIL_W - 88, h: 476, cols: 10, rows: 4, icon: 74 };
+export const LAUNCH_MAX = LAUNCH.cols * LAUNCH.rows;
+export function launchTiles(n) {
+  const L = LAUNCH, w = L.w / L.cols, h = L.h / L.rows;
+  return Array.from({ length: Math.min(n, LAUNCH_MAX) }, (_, i) => ({
+    x: Math.round(L.x + (i % L.cols) * w), y: Math.round(L.y + Math.floor(i / L.cols) * h), w: Math.round(w), h: Math.round(h),
+  }));
+}
+// Line icons for launch tiles (100 x 100 box).
+const LAUNCH_ICONS = {
+  app: `<rect x="20" y="20" width="60" height="60" rx="14"/>`,
+  folder: `<path d="M14 30 a6 6 0 0 1 6 -6 h20 l8 9 h32 a6 6 0 0 1 6 6 v35 a6 6 0 0 1 -6 6 h-60 a6 6 0 0 1 -6 -6 Z"/>`,
+  link: `<path d="M44 56 a14 14 0 0 0 20 0 l12 -12 a14 14 0 0 0 -20 -20 l-6 6"/><path d="M56 44 a14 14 0 0 0 -20 0 l-12 12 a14 14 0 0 0 20 20 l6 -6"/>`,
+  terminal: `<rect x="12" y="20" width="76" height="60" rx="8"/><path d="M28 40 l12 10 l-12 10"/><line x1="48" y1="62" x2="68" y2="62"/>`,
+  moon: `<path d="M62 18 a32 32 0 1 0 20 50 a26 26 0 1 1 -20 -50 Z"/>`,
+  mic: `<rect x="38" y="14" width="24" height="44" rx="12"/><path d="M26 48 a24 24 0 0 0 48 0"/><line x1="50" y1="72" x2="50" y2="86"/>`,
+  lock: `<rect x="24" y="44" width="52" height="40" rx="8"/><path d="M34 44 v-10 a16 16 0 0 1 32 0 v10"/>`,
+  power: `<path d="M34 28 a30 30 0 1 0 32 0"/><line x1="50" y1="14" x2="50" y2="48"/>`,
+  bolt: `<path d="M56 12 L26 56 h22 l-6 32 l32 -46 h-22 Z"/>`,
+  play: `<path d="M34 22 L78 50 L34 78 Z"/>`,
+  home: `<path d="M16 48 L50 20 L84 48"/><path d="M26 42 v38 h48 v-38"/>`,
+  star: `<path d="M50 14 l11 23 l25 3 l-18 17 l5 25 l-23 -12 l-23 12 l5 -25 l-18 -17 l25 -3 Z"/>`,
+  mail: `<rect x="14" y="24" width="72" height="52" rx="8"/><path d="M16 28 l34 26 l34 -26"/>`,
+  code: `<path d="M36 30 l-20 20 l20 20"/><path d="M64 30 l20 20 l-20 20"/>`,
+  camera: `<rect x="12" y="30" width="76" height="50" rx="8"/><circle cx="50" cy="55" r="14"/><path d="M36 30 l6 -10 h16 l6 10"/>`,
+  grid: `${[22, 50, 78].flatMap((y) => [22, 50, 78].map((x) => `<circle cx="${x}" cy="${y}" r="7" fill="#fff" stroke="none"/>`)).join("")}`,
+  timer: `<circle cx="50" cy="56" r="30"/><path d="M50 56 V38"/><line x1="42" y1="14" x2="58" y2="14"/><line x1="50" y1="14" x2="50" y2="26"/><line x1="76" y1="28" x2="82" y2="22"/>`,
+  sparkle: `<path d="M50 12 C53 38 62 47 88 50 C62 53 53 62 50 88 C47 62 38 53 12 50 C38 47 47 38 50 12 Z"/>`,
+};
+// iOS-style default colors per icon (a button's "color" overrides): [top, bottom] of the gradient.
+const LAUNCH_COLORS = {
+  app: ["#8e9bb3", "#5f6b82"], folder: ["#5ac8fa", "#1a8fe3"], link: ["#4cd9c0", "#11a58c"], terminal: ["#4a4f5c", "#22252d"],
+  moon: ["#8f7cff", "#5a43e0"], mic: ["#ff6b6b", "#e0313d"], lock: ["#9aa3b5", "#646d80"], power: ["#ff7a59", "#e8452c"],
+  bolt: ["#ffd35a", "#f5a300"], play: ["#5fe38a", "#20b455"], home: ["#ffb057", "#f2811d"], star: ["#ffd84d", "#f2b400"],
+  mail: ["#5aa9ff", "#1f6fe8"], code: ["#c07bff", "#8a3ee8"], camera: ["#a2a9b8", "#6b7385"], sparkle: ["#ef9a78", "#cf6a45"], grid: ["#ff7eb3", "#7a5cff"], timer: ["#6ee0ff", "#2b7cff"],
+};
+const shade = (hex, f) => "#" + [1, 3, 5].map((i) => Math.round(Math.max(0, Math.min(255, parseInt(hex.slice(i, i + 2), 16) * f))).toString(16).padStart(2, "0")).join("");
+function launchIcon(b, x, y, s, dim) {
+  if (b.logoHref) {  // a real logo: macOS icons carry their own shape and margin; web icons get one
+    const id = `lc${b.id.replace(/[^a-z0-9]/gi, "")}`;
+    if (b.logoKind !== "web") {  // a macOS app icon's shape fills ~80% of its canvas; folders and files more
+      const k = s * (b.logoKind === "file" ? 1.1 : 1.24), o = (k - s) / 2;
+      return `<image x="${x - o}" y="${y - o}" width="${k}" height="${k}" href="${b.logoHref}" opacity="${dim ? 0.4 : 1}"/>`;
+    }
+    return `<clipPath id="${id}">${rrect(x, y, s, s, s * 0.225, "")}</clipPath>
+      <g opacity="${dim ? 0.4 : 1}">${rrect(x, y, s, s, s * 0.225, `fill="#ffffff"`)}
+      <image x="${x}" y="${y}" width="${s}" height="${s}" preserveAspectRatio="xMidYMid meet" clip-path="url(#${id})" href="${b.logoHref}"/></g>`;
+  }
+  const [c1, c2] = /^#[0-9a-f]{6}$/i.test(b.color || "") ? [shade(b.color, 1.18), shade(b.color, 0.82)] : LAUNCH_COLORS[b.icon] || LAUNCH_COLORS.app;
+  const id = `lg${b.id.replace(/[^a-z0-9]/gi, "")}`, g = s * 0.58, o = (s - g) / 2;
+  return `<defs><linearGradient id="${id}" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${c1}"/><stop offset="1" stop-color="${c2}"/></linearGradient></defs>
+    <g opacity="${dim ? 0.4 : 1}">${rrect(x, y, s, s, s * 0.225, `fill="url(#${id})"`)}
+    <g transform="translate(${x + o} ${y + o}) scale(${g / 100})" fill="none" stroke="#ffffff" stroke-width="8" stroke-linecap="round" stroke-linejoin="round">${LAUNCH_ICONS[b.icon] || LAUNCH_ICONS.app}</g></g>`;
+}
+function pageLaunch(d) {
+  const lp = d.launch;
+  if (!lp || !lp.buttons || !lp.buttons.length) {
+    const cx = LAUNCH.x + LAUNCH.w / 2;
+    return `<g>${navIcon("launch", cx - 60, 170, 120, C.faint)}
+      <text x="${cx}" y="350" text-anchor="middle" font-size="34" font-weight="800" fill="${C.ink}">No launch pad yet</text>
+      <text x="${cx}" y="395" text-anchor="middle" font-size="22" fill="${C.sub}">Install the helper on the Mac: launchpad/install.sh</text></g>`;
+  }
+  const L = LAUNCH, off = !lp.online;
+  return launchTiles(lp.buttons.length).map((t, i) => {
+    const b = lp.buttons[i], ix = t.x + (t.w - L.icon) / 2, iy = t.y + 6;
+    return `${launchIcon(b, ix, iy, L.icon, off)}
+      <text x="${t.x + t.w / 2}" y="${iy + L.icon + 24}" text-anchor="middle" font-size="16" font-weight="600" fill="${off ? C.faint : C.ink}">${esc(fit(b.label || b.id, 16, t.w - 8))}</text>`;
+  }).join("");
 }
 
 // ---- settings
 // Font cards, 3 x 2. Tapping one sends "set:font=<id>" (client-side setting, see dash.c).
 export function settingsCards() {
-  const x0 = RAIL_W + 44, y0 = 92, gap = 16, cols = 5, w = (W - x0 - 44 - gap * (cols - 1)) / cols, h = 140;
+  const x0 = RAIL_W + 44, y0 = 92, gap = 16, cols = 5, w = (W - x0 - 44 - gap * (cols - 1)) / cols, h = 118;
   return FONTS.map((f, i) => ({ font: f, x: Math.round(x0 + (i % cols) * (w + gap)), y: y0 + Math.floor(i / cols) * (h + gap), w: Math.round(w), h }));
 }
 
@@ -287,15 +432,38 @@ function pageSettings(d) {
       ${rrect(x, y, w, h, 18, `fill="${on ? C.accentDim : C.card}" stroke="${on ? C.accent : C.cardEdge}" stroke-width="${on ? 3 : 1.5}"`)}
       <clipPath id="sc${font.id}">${rrect(x, y, w, h, 18, "")}</clipPath>
       <g clip-path="url(#sc${font.id})">
-        <text x="${x + 20}" y="${y + 70}" font-size="${fs(58)}" font-weight="800" fill="${C.ink}">${esc(d.time.hhmm)}<tspan font-size="${fs(24)}" fill="${C.sub}" dx="6">${esc(d.time.ampm)}</tspan></text>
-        <text x="${x + 21}" y="${y + 104}" font-size="${fs(font.name.length > 14 ? 17 : 21)}" font-weight="700" fill="${on ? C.accent : C.sub}">${esc(font.name)}</text>
-        <text x="${x + 21}" y="${y + 127}" font-size="${fs(16)}" fill="${C.faint}">${d.current.temp}° ${esc(wmo(d.current.code)[0])}</text>
+        <text x="${x + 20}" y="${y + 58}" font-size="${fs(50)}" font-weight="800" fill="${C.ink}">${esc(d.time.hhmm)}<tspan font-size="${fs(22)}" fill="${C.sub}" dx="6">${esc(d.time.ampm)}</tspan></text>
+        <text x="${x + 21}" y="${y + 88}" font-size="${fs(font.name.length > 14 ? 17 : 20)}" font-weight="700" fill="${on ? C.accent : C.sub}">${esc(font.name)}</text>
+        <text x="${x + 21}" y="${y + 108}" font-size="${fs(15)}" fill="${C.faint}">${d.current.temp}° ${esc(wmo(d.current.code)[0])}</text>
       </g>
       ${on ? `<circle cx="${x + w - 24}" cy="${y + 24}" r="12" fill="${C.accent}"/><path d="M${x + w - 30} ${y + 24} l4 4 l8 -9" fill="none" stroke="${C.bg0}" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>` : ""}
     </g>`;
-  }).join("") + `<text x="${RAIL_W + 44}" y="${H - 22}" font-size="20" fill="${C.faint}" font-family="${fontStack("inter")}">Font for every page, saved on the mirror. Some are silly on purpose.</text>`;
+  }).join("") + brightnessRow(d.bright);
 }
-export const SETTINGS = { id: "settings", label: "Settings", render: pageSettings, noScale: true, header: () => ({ left: "SETTINGS · FONT", right: "" }) };
+
+// Screen brightness, set on the mirror (backlight; "Night" also darkens the picture).
+// Tapping one sends "set:bright=<pct>"; the device maps pct to the panel (see dash.c backlight()).
+export const BRIGHT = [{ pct: 0, name: "Night" }, { pct: 20, name: "Dim" }, { pct: 45, name: "Medium" }, { pct: 70, name: "Bright" }, { pct: 100, name: "Full" }];
+export function brightButtons() {
+  const x0 = RAIL_W + 44 + 150, y = 496, gap = 12, w = (W - 44 - x0 - gap * (BRIGHT.length - 1)) / BRIGHT.length, h = 60;
+  return BRIGHT.map((b, i) => ({ ...b, x: Math.round(x0 + i * (w + gap)), y, w: Math.round(w), h }));
+}
+function brightnessRow(cur) {
+  const sun = (cx, cy, r, col) => `<circle cx="${cx}" cy="${cy}" r="${r}" fill="${col}"/>` + Array.from({ length: 8 }, (_, i) => {
+    const a = (i * Math.PI) / 4, c = Math.cos(a), s = Math.sin(a);
+    return `<line x1="${(cx + c * (r + 3)).toFixed(1)}" y1="${(cy + s * (r + 3)).toFixed(1)}" x2="${(cx + c * (r + 3 + r * 0.7)).toFixed(1)}" y2="${(cy + s * (r + 3 + r * 0.7)).toFixed(1)}" stroke="${col}" stroke-width="2" stroke-linecap="round"/>`;
+  }).join("");
+  const moon = (cx, cy, col) => `<path d="M${cx + 5} ${cy - 10} a10 10 0 1 0 6 16 a8 8 0 1 1 -6 -16 Z" fill="${col}"/>`;
+  return `<g font-family="${fontStack("inter")}">
+    <text x="${RAIL_W + 44}" y="533" font-size="21" font-weight="700" fill="${C.sub}" letter-spacing="1">SCREEN</text>
+    ${brightButtons().map((b, i) => {
+      const on = String(b.pct) === String(cur), col = on ? C.accent : C.sub, cy = b.y + b.h / 2;
+      return `${rrect(b.x, b.y, b.w, b.h, 16, `fill="${on ? C.accentDim : C.card}" stroke="${on ? C.accent : C.cardEdge}" stroke-width="${on ? 3 : 1.5}"`)}
+        ${b.pct === 0 ? moon(b.x + 34, cy, col) : sun(b.x + 34, cy, 3 + i * 1.4, col)}
+        <text x="${b.x + 62}" y="${cy + 7}" font-size="20" font-weight="700" fill="${col}">${b.name}</text>`;
+    }).join("")}</g>`;
+}
+export const SETTINGS = { id: "settings", label: "Settings", render: pageSettings, noScale: true, header: () => ({ left: "SETTINGS", right: "" }) };
 export const ALL_PAGES = () => [...PAGES, SETTINGS];
 
 // Top-right cog that opens Settings (tap target in tapTargets).
@@ -354,6 +522,7 @@ export const PAGES = [
   { id: "hourly", label: "Hourly", nav: "hourly", render: pageHourly },
   { id: "radar", label: "Radar", nav: "radar", render: pageRadar, header: () => ({ left: "", right: "" }) },
   { id: "clock", label: "Clock", nav: "clock", render: pageClock },
+  { id: "launch", label: "Launch", nav: "launch", render: pageLaunch, header: (d) => ({ left: "LAUNCH PAD", right: d.launch ? `${d.launch.name} \u00b7 ${d.launch.online ? "online" : `offline, seen ${ago(d.launch.age)}`}` : "" }) },
   { id: "music", label: "Music", nav: "music", render: pageMusic, header: (d) => ({ left: "NOW PLAYING", right: d.music && d.music.device ? `on ${d.music.device}` : "" }) },
   { id: "claude", label: "Claude", nav: "claude", render: pageClaude, header: (d) => ({ left: "CLAUDE CODE USAGE", right: d.claude && !d.claude.sample ? `updated ${ago(d.claude.age)}` : "" }) },
 ];
@@ -378,19 +547,25 @@ const railSlotH = () => Math.min(128, Math.floor((H - railTop() - 8) / PAGES.len
 // Touch regions for the device client, as text lines "x y w h pageId".
 // The device reads this from the Worker (/layout.txt), so moving the rail never needs a reflash.
 // "x y w h target [page]": target is a page id, or "set:key=value" (a client setting);
-// rows with a page only count on that page. v2 adds the cog and the Settings page,
+// rows with a page only count on that page. "list:toggle" flips the Music list (v4 clients).
+// v2 adds the cog and the Settings page,
 // which older clients (no per-page rows, no settings) don't get.
 export function tapTargets(v = 1) {
   const top = railTop(), slotH = railSlotH();
   const rows = [[0, 0, RAIL_W, top, "claude"]];
   PAGES.forEach((p, i) => rows.push([0, top + i * slotH, RAIL_W, i === PAGES.length - 1 ? H - (top + i * slotH) : slotH, p.id]));
   if (v >= 3) {  // per-page refresh hints and Music controls ("act:" targets)
-    rows.push(["!", "refresh", "music", 5]);
+    rows.push(["!", "refresh", "music", v >= 4 ? 30 : 5]);  // v4 polls /music/list.txt instead
     musicButtons().forEach(([act, cx, cy, r]) => rows.push([cx - r - 14, cy - r - 14, 2 * r + 28, 2 * r + 28, `act:${act}`, "music"]));
   }
   if (v >= 2) {
     rows.push([W - 100, 0, 100, 100, "settings"]);
     settingsCards().forEach((c) => rows.push([c.x, c.y, c.w, c.h, `set:font=${c.font.id}`, "settings"]));
+    if (v >= 4) {  // v4: brightness and the list header (older clients would take them for pages)
+      brightButtons().forEach((b) => rows.push([b.x, b.y, b.w, b.h, `set:bright=${b.pct}`, "settings"]));
+      const h = LIST.head;  // Music: the list header switches tracks <-> playlists
+      rows.push([h.x, h.y, h.w, h.h, "list:toggle", "music"]);
+    }
   }
   return rows.map((r) => r.join(" ")).join("\n") + "\n";
 }
@@ -403,6 +578,14 @@ function rail(active, claude) {
     const on = p.id === active;
     const y = top + i * slotH;
     const col = on ? C.accent : C.sub;
+    if (slotH < 96) {  // many pages: icon and label side by side
+      const cy = y + (slotH - 8) / 2;
+      return `<g data-page="${p.id}" style="cursor:pointer">
+        ${on ? rrect(14, y, RAIL_W - 28, slotH - 8, 18, `fill="${C.accentDim}"`) : ""}
+        ${navIcon(p.nav, 28, cy - 17, 34, col)}
+        <text x="74" y="${cy + 8}" font-size="22" font-weight="${on ? 700 : 600}" fill="${col}">${esc(p.label)}</text>
+      </g>`;
+    }
     return `<g data-page="${p.id}" style="cursor:pointer">
       ${on ? rrect(16, y, RAIL_W - 32, slotH - 12, 20, `fill="${C.accentDim}"`) : ""}
       ${navIcon(p.nav, RAIL_W / 2 - iconS / 2, y + 10, iconS, col)}

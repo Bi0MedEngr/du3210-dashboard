@@ -3,9 +3,10 @@
 //   secrets: SPOTIFY_CLIENT_ID, SPOTIFY_CLIENT_SECRET
 //   /spotify/login     start linking (only while nothing is linked, or with ?key=DASH_KEY)
 //   /spotify/callback  Spotify redirects here; stores the refresh token
-//   /spotify/act?do=toggle|play|pause|next|prev
+//   /spotify/act?do=toggle|play|pause|next|prev, do=pick&pl=PLAYLIST&i=N (play track N of a playlist),
+//     or do=startpl&v=VERSION&i=N (start row N of the playlists list, see playlistRows)
 const API = "https://api.spotify.com/v1";
-const SCOPES = "user-read-currently-playing user-read-playback-state user-modify-playback-state";
+const SCOPES = "user-read-currently-playing user-read-playback-state user-modify-playback-state playlist-read-private playlist-read-collaborative user-read-recently-played";
 const K_REFRESH = "spotify:refresh", K_ACCESS = "spotify:access", K_STATE = "spotify:state:";
 
 const redirectUri = (url) => `${url.origin.replace(/^http:/, "https:")}/spotify/callback`;
@@ -37,7 +38,7 @@ async function accessToken(env) {
   return t.access_token;
 }
 
-export async function spotifyRoute(url, env, keyOk) {
+export async function spotifyRoute(url, env, keyOk, ctx) {
   const p = url.pathname;
   if (p === "/spotify/act" && env.DASH_KEY && !keyOk) return new Response("unauthorized\n", { status: 401 });
   if (!configured(env)) return page("Spotify isn't set up", "<p>Add the SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET Worker secrets first.</p>", 503);
@@ -63,7 +64,28 @@ export async function spotifyRoute(url, env, keyOk) {
     const tok = await accessToken(env);
     if (!tok) return new Response("not linked\n", { status: 409 });
     let act = url.searchParams.get("do");
-    const call = (method, path) => fetch(`${API}${path}`, { method, headers: { authorization: `Bearer ${tok}` } });
+    const call = (method, path, body) => fetch(`${API}${path}`, {
+      method, headers: { authorization: `Bearer ${tok}`, ...(body ? { "content-type": "application/json" } : {}) },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    if (act === "pick") {
+      const pl = url.searchParams.get("pl") || "", i = Number(url.searchParams.get("i"));
+      if (!PLAYLIST_ID.test(pl) || !Number.isInteger(i) || i < 0 || i > 9999) return new Response("bad pick\n", { status: 400 });
+      // By track, not position: Spotify skips unplayable entries, so a position can land further down.
+      const tracks = await listTracks(env, pl).catch(() => null), t = tracks && tracks[i];
+      if (t && !t.ok) return new Response("unplayable\n", { status: 409 });
+      const ctx = `spotify:playlist:${pl}`;
+      let r = await call("PUT", "/me/player/play", { context_uri: ctx, offset: t ? { uri: t.alt || t.uri } : { position: i } });
+      if (!r.ok && t) r = await call("PUT", "/me/player/play", { context_uri: ctx, offset: { position: i } });
+      return new Response(`pick ${r.status}\n`, { status: r.ok ? 200 : 502 });
+    }
+    if (act === "startpl") {
+      const rows = await playlistRows(env, ctx), i = Number(url.searchParams.get("i"));
+      const row = rows && rows.version === url.searchParams.get("v") && rows.rows[i];
+      if (!row) return new Response("stale list\n", { status: 409 });
+      const r = await call("PUT", "/me/player/play", { context_uri: `spotify:playlist:${row.id}` });
+      return new Response(`startpl ${r.status}\n`, { status: r.ok ? 200 : 502 });
+    }
     if (act === "toggle") {
       const s = await call("GET", "/me/player");
       act = s.status === 200 && (await s.json()).is_playing ? "pause" : "play";
@@ -76,6 +98,185 @@ export async function spotifyRoute(url, env, keyOk) {
     return new Response(`${act} ${r.status}\n`, { status: r.ok ? 200 : 502 });
   }
   return new Response("not found\n", { status: 404 });
+}
+
+// ---- playlist (the Music page's scrolling list)
+// Since Spotify's Feb 2026 Web API changes, playlist tracks come from /playlists/{id}/items
+// (each entry's track is under "item"; /tracks answers 403), and only for playlists the
+// linked user owns or collaborates on.
+const PLAYLIST_ID = /^[A-Za-z0-9]{10,40}$/;
+const MAX_TRACKS = 1000;
+const META = new Map();   // id -> {at, meta}: name/snapshot, rechecked every 60 s
+const TRACKS = new Map(); // id|snapshot -> [{uri, alt, name, artist, dur}]
+
+async function playlistMeta(tok, id) {
+  const hit = META.get(id);
+  if (hit && Date.now() - hit.at < 60000) return hit.meta;
+  const r = await fetch(`${API}/playlists/${id}?fields=name,snapshot_id,items(total)`, { headers: { authorization: `Bearer ${tok}` } });
+  if (!r.ok) return null;
+  const j = await r.json();
+  const meta = { id, name: j.name || "Playlist", snap: j.snapshot_id || "", total: (j.items && j.items.total) || 0 };
+  if (META.size > 20) META.clear();
+  META.set(id, { at: Date.now(), meta });
+  return meta;
+}
+
+// Cached per snapshot (a playlist edit makes a new one): isolate memory, then KV.
+async function playlistTracks(env, tok, meta) {
+  const key = `${meta.id}|${meta.snap}`, kvKey = `spotify:pl3:${meta.id}:${meta.snap}`;
+  if (TRACKS.has(key)) return TRACKS.get(key);
+  const stored = await env.DASH_KV.get(kvKey, "json").catch(() => null);
+  if (Array.isArray(stored)) return TRACKS.set(key, stored), stored;
+  const fields = "next,items(is_local,item(uri,linked_from(uri),is_playable,name,duration_ms,artists(name),show(name)))";
+  const out = [];
+  for (let off = 0; off < Math.min(meta.total, MAX_TRACKS); off += 100) {
+    const r = await fetch(`${API}/playlists/${meta.id}/items?market=from_token&limit=100&offset=${off}&fields=${encodeURIComponent(fields)}`, { headers: { authorization: `Bearer ${tok}` } });
+    if (!r.ok) return null;
+    const j = await r.json();
+    for (const e of j.items || []) {
+      const it = e.item || {};  // null for removed tracks; keep the slot so positions line up
+      out.push({ ok: !!it.uri && it.is_playable !== false && !e.is_local, uri: (it.linked_from && it.linked_from.uri) || it.uri || "", alt: it.uri || "", name: it.name || "Unavailable", artist: (it.artists || []).map((a) => a.name).join(", ") || (it.show && it.show.name) || "", dur: it.duration_ms || 0 });
+    }
+    if (!j.next) break;
+  }
+  if (TRACKS.size > 4) TRACKS.clear();
+  TRACKS.set(key, out);
+  await env.DASH_KV.put(kvKey, JSON.stringify(out), { expirationTtl: 14 * 86400 }).catch(() => {});
+  return out;
+}
+
+const contextPlaylist = (s) => {
+  const m = s && s.context && s.context.type === "playlist" && /^spotify:playlist:([A-Za-z0-9]+)$/.exec(s.context.uri || "");
+  return m && PLAYLIST_ID.test(m[1]) ? m[1] : null;
+};
+
+// The list for /music/list.txt: {id, name, snap, tracks, cur} for the playlist that is playing,
+// {none: reason} otherwise, or null when Spotify can't be asked.
+// The player's state, once per /music/list.txt: the parsed /me/player answer, {} when
+// nothing is playing (204), or null when Spotify can't be asked.
+// market=from_token: Spotify may play a relinked copy of a track (another URI); with a
+// market both answers carry the original in linked_from, so either URI can match.
+export async function playerState(env) {
+  if (!configured(env)) return null;
+  const tok = await accessToken(env);
+  if (!tok) return null;
+  const r = await fetch(`${API}/me/player?market=from_token`, { headers: { authorization: `Bearer ${tok}` } });
+  if (r.status === 204) return {};
+  return r.ok ? r.json() : null;
+}
+
+// "np ID PLAYING PROGRESS_MS DURATION_MS" for the device's progress bar and clock.
+export function npLine(s) {
+  const it = s && s.item;
+  if (!it) return "np - 0 0 0";
+  const id = (/[A-Za-z0-9]{10,40}$/.exec(it.uri || "") || ["-"])[0];
+  return `np ${id} ${s.is_playing ? 1 : 0} ${s.progress_ms || 0} ${it.duration_ms || 0}`;
+}
+
+export async function playingList(env, s) {
+  if (!s) return null;
+  const tok = await accessToken(env);
+  if (!tok) return null;
+  if (!s.item && !s.context) return { none: "idle" };
+  const id = contextPlaylist(s);
+  if (!id) return { none: "context" };
+  const meta = await playlistMeta(tok, id);
+  if (!meta) return { none: "private" };
+  const tracks = await playlistTracks(env, tok, meta);
+  if (!tracks) return { none: "private" };
+  return { ...meta, tracks, cur: playingRow(tracks, s.item) };
+}
+
+// The row of the playing track. Spotify sometimes plays another copy of a song than the one in
+// the playlist (a different URI, and no linked_from), so fall back to title + first artist,
+// taking the closest length when the playlist has the song more than once.
+const norm = (t) => String(t || "").toLowerCase().replace(/\s+-\s+.*$|\s*[([].*?[)\]]/g, "").replace(/[^a-z0-9]+/g, " ").trim();
+function playingRow(tracks, it) {
+  if (!it) return -1;
+  const ids = [it.uri, it.linked_from && it.linked_from.uri].filter(Boolean);
+  const exact = tracks.findIndex((t) => ids.includes(t.uri) || ids.includes(t.alt));
+  if (exact >= 0) return exact;
+  const name = norm(it.name), artist = norm(it.artists && it.artists[0] && it.artists[0].name);
+  let best = -1;
+  tracks.forEach((t, i) => {
+    if (norm(t.name) !== name || norm(t.artist.split(", ")[0]) !== artist) return;
+    if (best < 0 || Math.abs(t.dur - it.duration_ms) < Math.abs(tracks[best].dur - it.duration_ms)) best = i;
+  });
+  return best;
+}
+
+// Rows for one tile of the list (the device asks for tiles as it scrolls).
+export async function listTracks(env, id) {
+  if (!configured(env) || !PLAYLIST_ID.test(id)) return null;
+  const tok = await accessToken(env);
+  const meta = tok && (await playlistMeta(tok, id));
+  return meta ? playlistTracks(env, tok, meta) : null;
+}
+
+// ---- playlists (the list's other mode): recently played playlists first, then the library
+// {version, rows: [{id, name, sub, recent}]} or null (not linked / missing scopes).
+// Building it takes several Spotify calls, so it is kept in KV and served at once; a copy
+// older than 2 minutes is rebuilt in the background (ctx.waitUntil).
+const K_ROWS = "spotify:rows";
+const ROWS = { at: 0, val: null };
+export async function playlistRows(env, ctx) {
+  if (ROWS.val && Date.now() - ROWS.at < 30000) return ROWS.val;
+  const kv = await env.DASH_KV.get(K_ROWS, "json").catch(() => null);
+  if (kv && kv.val) {
+    ROWS.val = kv.val, ROWS.at = Date.now();
+    if (Date.now() - kv.at > 120000 && ctx) ctx.waitUntil(buildRows(env).catch(() => null));
+    return kv.val;
+  }
+  return buildRows(env);
+}
+
+async function buildRows(env) {
+  if (!configured(env)) return null;
+  const tok = await accessToken(env);
+  if (!tok) return null;
+  const get = async (path) => {
+    const r = await fetch(`${API}${path}`, { headers: { authorization: `Bearer ${tok}` } });
+    return r.ok ? r.json() : null;
+  };
+  const page = (off) => get(`/me/playlists?limit=50&offset=${off}`);
+  const [first, played] = await Promise.all([page(0), get("/me/player/recently-played?limit=50")]);
+  if (!first) return null;  // most likely the login predates the playlist scopes
+  const rest = [];
+  for (let off = 50; off < Math.min(first.total || 0, 300); off += 50) rest.push(page(off));
+  const lib = [];
+  for (const j of [first, ...(await Promise.all(rest))]) {
+    for (const p of (j && j.items) || []) {
+      if (!p || !PLAYLIST_ID.test(p.id || "")) continue;
+      const n = (p.items && p.items.total) ?? (p.tracks && p.tracks.total);
+      const owner = p.owner && (p.owner.display_name || p.owner.id);
+      lib.push({ id: p.id, name: p.name || "Playlist", sub: [n != null ? `${n} track${n === 1 ? "" : "s"}` : "", owner].filter(Boolean).join(" · ") });
+    }
+  }
+  const ids = [];
+  for (const it of (played && played.items) || []) {
+    const id = contextPlaylist(it);
+    if (id && !ids.includes(id) && ids.length < 4) ids.push(id);
+  }
+  const recent = (await Promise.all(ids.map(async (id) => {
+    const known = lib.find((p) => p.id === id);
+    const meta = known || (await get(`/playlists/${id}?fields=name,owner(display_name,id)`).catch(() => null));
+    return meta && { id, name: meta.name || "Playlist", sub: `Played recently · ${known ? known.sub : (meta.owner && (meta.owner.display_name || meta.owner.id)) || ""}`, recent: true };
+  }))).filter(Boolean);
+  const rows = [...recent, ...lib];
+  let h = 0;
+  for (const c of rows.map((r) => r.id).join(",")) h = (h * 31 + c.charCodeAt(0)) >>> 0;
+  const val = { version: h.toString(36), rows };
+  ROWS.val = val, ROWS.at = Date.now();
+  await env.DASH_KV.put(K_ROWS, JSON.stringify({ at: Date.now(), val })).catch(() => {});
+  return val;
+}
+
+// The playlists list plus the playing playlist's row, for /music/list.txt?mode=playlists.
+export async function playlistsList(env, ctx, s) {
+  const pl = await playlistRows(env, ctx);
+  if (!pl) return null;
+  const id = contextPlaylist(s);
+  return { ...pl, cur: id ? pl.rows.findIndex((x) => x.id === id) : -1 };
 }
 
 // Display model for the Music page: {linked, playing, track, artist, album, art, progress, duration, device} or null.
@@ -95,5 +296,6 @@ export async function nowPlaying(env) {
     album: (it.album && it.album.name) || "", artUrl: art ? art.url : null,
     progress: s.progress_ms || 0, duration: it.duration_ms || 0,
     device: s.device ? s.device.name : "", shuffle: !!s.shuffle_state,
+    playlist: contextPlaylist(s) ? (await playlistMeta(tok, contextPlaylist(s)).catch(() => null)) || { none: "private" } : null,
   };
 }

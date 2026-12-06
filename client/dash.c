@@ -1,6 +1,6 @@
 // DU3210 dashboard client: fetch the page PNG from the Worker over plain HTTP,
-// draw it on /dev/fb0, switch pages on taps in the nav rail, and hand newer
-// firmware images on the SD card to the stock updater.
+// draw it on /dev/fb0, switch pages on taps in the nav rail, scroll the Music page's
+// playlist under a finger, and hand newer firmware images on the SD card to the stock updater.
 //
 // Static musl armhf build (see build.sh). Settings come from the environment:
 //   DASH_URL      http://host[:port]   (required)
@@ -10,7 +10,7 @@
 //   DASH_SD       SD mount point for firmware updates (default /mnt/extsd)
 //   DASH_RADAR_MS ms per radar frame (default 300); the newest frame holds 2 s
 //   DASH_KEY      dashboard key, sent with Worker requests (needed for the Claude and Music data)
-// Settings chosen on the Settings page (font) are kept in /etc/dash/settings, with a copy
+// Settings chosen on the Settings page (font, bright) are kept in /etc/dash/settings, with a copy
 // on the SD card (dash/settings) that is restored after a firmware update clears /etc.
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -73,6 +73,7 @@ static struct {
   size_t len;
 } fb;
 static int g2d_swizzle = -1;  // see pack()
+static int sw_dim = 256;      // software dimming, /256 (Night, or no backlight control); see backlight()
 
 // Allwinner sunxi fb ioctls, as used by the stock app.
 #define FBIO_CACHE_SYNC 0x4630
@@ -121,6 +122,7 @@ static int fb_open(void) {
 // DASH_SWIZZLE=1 writes pixels as B<<24|G<<16|R<<8|0xff. Not needed on the DU3210: a
 // byte-level test card showed the panel takes plain ARGB8888 through the rotation.
 static inline uint32_t pack(uint8_t r, uint8_t g, uint8_t b) {
+  if (sw_dim < 256) r = r * sw_dim >> 8, g = g * sw_dim >> 8, b = b * sw_dim >> 8;
   if (g2d_swizzle > 0) return (uint32_t)b << 24 | (uint32_t)g << 16 | (uint32_t)r << 8 | 0xff;
   const struct fb_var_screeninfo *v = &fb.v;
   uint32_t p = ((uint32_t)(r >> (8 - v->red.length)) << v->red.offset) |
@@ -266,13 +268,13 @@ static int parse_url(const char *u) {
 
 static char key_q[80];  // "&key=..." from DASH_KEY, or empty
 
-// GET path; returns body (malloc'd) and its length, or NULL.
-static uint8_t *http_get(const char *path, size_t *outlen) {
+// GET path from h:pt (timeout in s); returns body (malloc'd) and its length, or NULL.
+static uint8_t *http_get_at(const char *h, const char *pt, const char *path, size_t *outlen, int timeout) {
   struct addrinfo hints = {.ai_family = AF_INET, .ai_socktype = SOCK_STREAM}, *ai = NULL;
-  int e = getaddrinfo(host, port, &hints, &ai);
-  if (e) return logf_("dns %s: %s", host, gai_strerror(e)), NULL;
+  int e = getaddrinfo(h, pt, &hints, &ai);
+  if (e) return logf_("dns %s: %s", h, gai_strerror(e)), NULL;
   int s = socket(AF_INET, SOCK_STREAM, 0);
-  struct timeval tv = {15, 0};
+  struct timeval tv = {timeout, 0};
   setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
   setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
   if (connect(s, ai->ai_addr, ai->ai_addrlen)) {
@@ -287,7 +289,7 @@ static uint8_t *http_get(const char *path, size_t *outlen) {
   int keyed = *key_q && strncmp(path, "/radar/", 7);
   int n = snprintf(req, sizeof req,
                    "GET %s%s%s HTTP/1.0\r\nHost: %s\r\nUser-Agent: du3210-dash/1\r\nAccept: */*\r\nConnection: close\r\n\r\n",
-                   path, keyed ? (strchr(path, '?') ? "" : "?") : "", keyed ? (strchr(path, '?') ? key_q : key_q + 1) : "", host);
+                   path, keyed ? (strchr(path, '?') ? "" : "?") : "", keyed ? (strchr(path, '?') ? key_q : key_q + 1) : "", h);
   if (n >= (int)sizeof req) return logf_("path too long"), close(s), NULL;
   if (write(s, req, n) != n) return logf_("send failed"), close(s), NULL;
   size_t cap = 256 << 10, len = 0;
@@ -331,18 +333,22 @@ static uint8_t *http_get(const char *path, size_t *outlen) {
   return buf;
 }
 
+static uint8_t *http_get(const char *path, size_t *outlen) { return http_get_at(host, port, path, outlen, 15); }
+
 // ---------------------------------------------------------------- tap layout
-#define MAXT 32
+#define MAXT 96
 typedef struct { int x, y, w, h; char page[40], only[24]; } tap_t;  // only: active on that page
 static tap_t taps[MAXT];
 static int ntaps;
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;  // guards taps and the fetch state below
 static struct { char page[24]; int s; } refresh_hint[8];  // per-page refresh, from the layout
 static int nhints;
+static char launch_host[48], launch_port[8];  // the Mac running the launch pad helper (from the layout)
+static int launch_icon = 0, launch_icon_top = 0;  // icon box in a launch cell (flash); 0 = the whole cell
 
 static void load_layout(void) {
   size_t n;
-  char *b = (char *)http_get("/layout.txt?v=3", &n);
+  char *b = (char *)http_get("/layout.txt?v=5", &n);
   if (!b) return;
   b = realloc(b, n + 1);
   b[n] = 0;
@@ -351,8 +357,15 @@ static void load_layout(void) {
   int k = 0, nh = 0;
   char *save = NULL;
   for (char *line = strtok_r(b, "\n", &save); line && k < MAXT; line = strtok_r(NULL, "\n", &save)) {
-    if (line[0] == '!') {  // "! refresh PAGE SECONDS"
+    if (line[0] == '!') {  // "! refresh PAGE SECONDS" or "! launch IP PORT"
+      char lh[48], lp[8];
       if (nh < 8 && sscanf(line, "! refresh %23s %d", hint[nh].page, &hint[nh].s) == 2 && hint[nh].s >= 2) nh++;
+      else if (sscanf(line, "! launchicon %d %d", &launch_icon, &launch_icon_top) == 2) continue;
+      else if (sscanf(line, "! launch %47s %7s", lh, lp) == 2 && strspn(lh, "0123456789.") == strlen(lh) && strspn(lp, "0123456789") == strlen(lp)) {
+        pthread_mutex_lock(&mu);
+        snprintf(launch_host, sizeof launch_host, "%s", lh), snprintf(launch_port, sizeof launch_port, "%s", lp);
+        pthread_mutex_unlock(&mu);
+      }
       continue;
     }
     if (t[k].only[0] = 0, sscanf(line, "%d %d %d %d %39s %23s", &t[k].x, &t[k].y, &t[k].w, &t[k].h, t[k].page, t[k].only) >= 5) k++;
@@ -410,34 +423,45 @@ static void touch_open(void) {
   logf_("no touchscreen found");
 }
 
-// Returns 1 and sets *lx,*ly (logical coords) when a tap is released.
-static int touch_read(int *lx, int *ly) {
-  struct input_event ev[32];
-  ssize_t n = read(ts.fd, ev, sizeof ev);
-  int tapped = 0;
-  for (int i = 0; i < n / (ssize_t)sizeof ev[0]; i++) {
-    struct input_event *e = &ev[i];
-    if (e->type == EV_ABS) {
-      if (e->code == ABS_MT_POSITION_X || e->code == ABS_X) ts.x = e->value;
-      else if (e->code == ABS_MT_POSITION_Y || e->code == ABS_Y) ts.y = e->value;
-      else if (e->code == ABS_MT_TRACKING_ID) {
-        if (e->value < 0 && ts.down) tapped = 1, ts.down = 0;
-        else if (e->value >= 0) ts.down = 1;
-      }
-    } else if (e->type == EV_KEY && e->code == BTN_TOUCH) {
-      if (e->value) ts.down = 1;
-      else if (ts.down) tapped = 1, ts.down = 0;
-    }
-  }
-  if (!tapped) return 0;
+static void touch_logical(int *lx, int *ly) {
   double fx = (double)(ts.x - ts.xmin) / (ts.xmax - ts.xmin + 1);
   double fy = (double)(ts.y - ts.ymin) / (ts.ymax - ts.ymin + 1);
   if (ts.swap) { double t = fx; fx = fy; fy = t; }
   if (ts.invx) fx = 1 - fx;
   if (ts.invy) fy = 1 - fy;
   *lx = (int)(fx * LW), *ly = (int)(fy * LH);
-  logf_("tap raw %d,%d -> %d,%d", ts.x, ts.y, *lx, *ly);
-  return 1;
+}
+
+// Reads every pending touch event. Returns TOUCH_* bits for what happened (a quick tap can
+// be DOWN|UP at once) and sets *lx,*ly to the latest position in logical coordinates.
+#define TOUCH_DOWN 1
+#define TOUCH_MOVE 2
+#define TOUCH_UP 4
+static int touch_events(int *lx, int *ly) {
+  struct input_event ev[32];
+  int out = 0;
+  for (;;) {
+    ssize_t n = read(ts.fd, ev, sizeof ev);
+    if (n <= 0) break;
+    for (int i = 0; i < n / (ssize_t)sizeof ev[0]; i++) {
+      struct input_event *e = &ev[i];
+      if (e->type == EV_ABS) {
+        if (e->code == ABS_MT_POSITION_X || e->code == ABS_X) ts.x = e->value, out |= ts.down ? TOUCH_MOVE : 0;
+        else if (e->code == ABS_MT_POSITION_Y || e->code == ABS_Y) ts.y = e->value, out |= ts.down ? TOUCH_MOVE : 0;
+        else if (e->code == ABS_MT_TRACKING_ID) {
+          if (e->value < 0 && ts.down) out |= TOUCH_UP, ts.down = 0;
+          else if (e->value >= 0 && !ts.down) out |= TOUCH_DOWN, ts.down = 1;
+        }
+      } else if (e->type == EV_KEY && e->code == BTN_TOUCH) {
+        if (e->value && !ts.down) out |= TOUCH_DOWN, ts.down = 1;
+        else if (!e->value && ts.down) out |= TOUCH_UP, ts.down = 0;
+      }
+    }
+    if (n < (ssize_t)sizeof ev) break;
+  }
+  if (out) touch_logical(lx, ly);
+  if (out & TOUCH_UP) logf_("touch up raw %d,%d -> %d,%d", ts.x, ts.y, *lx, *ly);
+  return out;
 }
 
 // ---------------------------------------------------------------- SD firmware update
@@ -639,7 +663,7 @@ typedef struct {
 } page_t;
 static page_t pages[MAXT];
 static int npages, kick, refresh_s = 30;
-static char pending_act[24];  // "act:" tap waiting for the fetch thread
+static char pending_act[240];  // "act:" tap (an action name) or a list pick (a path), for the fetch thread
 
 static int page_refresh(const char *name) {  // call with mu held
   for (int i = 0; i < nhints; i++)
@@ -658,13 +682,17 @@ static page_t *page_slot(const char *name) {  // call with mu held
   return p;
 }
 
+static int list_mode;  // Music list: 0 the playing playlist's tracks, 1 the user's playlists (guarded by mu)
+
 static int fetch_page(const char *name) {
   char path[256], q[sizeof settings_q];
   pthread_mutex_lock(&mu);
   snprintf(q, sizeof q, "%s", settings_q);
+  int pls = list_mode;
   pthread_mutex_unlock(&mu);
   // radar=0: the client draws the radar map and frames itself (see radar_fetch).
-  snprintf(path, sizeof path, "/?page=%s%s%s", name, strcmp(name, "radar") ? "" : "&radar=0", q);
+  snprintf(path, sizeof path, "/?page=%s%s%s%s", name, strcmp(name, "radar") ? "" : "&radar=0",
+           strcmp(name, "music") ? "" : pls ? "&np=1&list=playlists" : "&np=1", q);
   size_t n;
   uint8_t *png = http_get(path, &n);
   if (!png) return -1;
@@ -678,6 +706,320 @@ static int fetch_page(const char *name) {
   p->rgb = rgb, p->w = w, p->h = h, p->at = now_s(), p->retry = 0, p->gen++;
   pthread_mutex_unlock(&mu);
   return 0;
+}
+
+static uint8_t *get_png(const char *path, int want_c, int *w, int *h);
+
+// ---------------------------------------------------------------- playlist (Music page)
+// /music/list.txt gives the list's box on screen and the playlist; the rows come as
+// PNG tiles of PERTILE rows (/music/tile.png...&t=K), fetched around what is on screen.
+// The device scrolls them under a finger and tints the playing row itself, so neither
+// a scroll nor a new song needs the Worker. Guarded by mu.
+#define LTILES 6
+static struct {
+  int x, y, w, h, rowh, per;  // the scrolling view, logical coords
+  uint8_t card[3], hl[3], bar[3];
+  int hx, hy, hw, hh;  // the card header (tap: switch list mode)
+  char id[48], tile[200], pick[200], q[sizeof settings_q];  // tile path; pick path (+&i=ROW); settings (font)
+  int n, cur;  // rows, playing row (-1 none)
+  struct { int t; uint8_t *rgb; } tl[LTILES];  // t = -1: empty slot
+  int lo, hi;  // tiles wanted around the view (set by the main thread)
+  double tile_retry;
+  unsigned gen;
+  // The player, for the progress bar and clock the device draws (the page leaves them out):
+  // track id, playing, position at np_at (monotonic s), length; what the page on screen shows.
+  char np_id[48], pg_id[48];
+  int np_playing, pg_playing, np_prog, np_dur, pg_set;
+  double np_at, np_due;
+  int bx, by, bw, bh, cx, cy;  // bar box; clock left x and baseline
+  uint8_t fillc[3], pausedc[3];
+  char digits_path[120];
+  uint8_t *digits;  // RGBA sprite, dw x dh
+  int dw, dh, dbase, dcw[11];
+  unsigned npgen;
+} lst = {.lo = -1, .hi = -1};
+
+static void list_drop_tiles(void) {  // call with mu held
+  for (int i = 0; i < LTILES; i++) free(lst.tl[i].rgb), lst.tl[i].rgb = NULL, lst.tl[i].t = -1;
+}
+
+static int hexrgb(const char *h, uint8_t *c) {
+  unsigned v;
+  if (strlen(h) != 6 || sscanf(h, "%6x", &v) != 1) return -1;
+  c[0] = v >> 16, c[1] = v >> 8, c[2] = v;
+  return 0;
+}
+
+// from_page: called right after the Music page was fetched (so the page matches this state).
+static void list_fetch(int from_page) {
+  size_t n;
+  pthread_mutex_lock(&mu);
+  int mode = list_mode;
+  pthread_mutex_unlock(&mu);
+  char *b = (char *)http_get(mode ? "/music/list.txt?v=2&mode=playlists" : "/music/list.txt?v=2", &n);
+  if (!b) return;
+  b = realloc(b, n + 1);
+  b[n] = 0;
+  int box[6] = {0}, head[4] = {0}, rows = 0, cur = -1, ok = 0;
+  char id[48] = "", tile[200] = "", pick[200] = "", c1[8] = "", c2[8] = "", c3[8] = "";
+  char np_id[48] = "-", f1[8] = "", f2[8] = "", dpath[120] = "";
+  int np_playing = 0, np_prog = 0, np_dur = 0, bar[4] = {0}, clk[2] = {0}, dg[13] = {0}, has_np = 0, ndg = 0;
+  char *save = NULL;
+  for (char *line = strtok_r(b, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
+    if (!strncmp(line, "box ", 4)) ok = sscanf(line + 4, "%d %d %d %d %d %d", &box[0], &box[1], &box[2], &box[3], &box[4], &box[5]) == 6;
+    else if (!strncmp(line, "colors ", 7)) sscanf(line + 7, "%7s %7s %7s", c1, c2, c3);
+    else if (!strncmp(line, "list ", 5) && sscanf(line + 5, "%47s %d %d", id, &rows, &cur) < 3) id[0] = 0, rows = 0;
+    else if (!strncmp(line, "tile ", 5)) snprintf(tile, sizeof tile, "%s", line + 5);
+    else if (!strncmp(line, "pick ", 5)) snprintf(pick, sizeof pick, "%s", line + 5);
+    else if (!strncmp(line, "head ", 5)) sscanf(line + 5, "%d %d %d %d", &head[0], &head[1], &head[2], &head[3]);
+    else if (!strncmp(line, "np ", 3)) has_np = sscanf(line + 3, "%47s %d %d %d", np_id, &np_playing, &np_prog, &np_dur) == 4;
+    else if (!strncmp(line, "bar ", 4)) sscanf(line + 4, "%d %d %d %d %7s %7s", &bar[0], &bar[1], &bar[2], &bar[3], f1, f2);
+    else if (!strncmp(line, "clock ", 6)) sscanf(line + 6, "%d %d", &clk[0], &clk[1]);
+    else if (!strncmp(line, "digits ", 7))
+      ndg = sscanf(line + 7, "%119s %d %d %d %d %d %d %d %d %d %d %d %d %d", dpath, &dg[0], &dg[1], &dg[2], &dg[3], &dg[4], &dg[5],
+                   &dg[6], &dg[7], &dg[8], &dg[9], &dg[10], &dg[11], &dg[12]);
+  }
+  free(b);
+  if (!ok || box[2] <= 0 || box[3] <= 0 || box[4] <= 0 || box[5] <= 0 || box[0] < 0 || box[1] < 0 ||
+      box[0] + box[2] > LW || box[1] + box[3] > LH) return (void)logf_("list.txt: bad box");
+  if (!*tile || !strcmp(id, "none") || rows <= 0) id[0] = 0, rows = 0, tile[0] = 0;
+  pthread_mutex_lock(&mu);
+  if (has_np) {  // the player: draw from it, and refetch the page when the track or play state changed
+    int changed = strcmp(np_id, lst.np_id) || np_playing != lst.np_playing || abs(np_prog - lst.np_prog) > 3000;
+    snprintf(lst.np_id, sizeof lst.np_id, "%s", np_id);
+    lst.np_playing = np_playing, lst.np_prog = np_prog, lst.np_dur = np_dur, lst.np_at = now_s();
+    if (changed) lst.npgen++;
+    if (bar[2] > 0 && bar[1] + bar[3] <= LH && bar[0] + bar[2] <= LW && bar[0] >= 0 && bar[1] >= 0)
+      lst.bx = bar[0], lst.by = bar[1], lst.bw = bar[2], lst.bh = bar[3], hexrgb(f1, lst.fillc), hexrgb(f2, lst.pausedc);
+    lst.cx = clk[0], lst.cy = clk[1];
+    if (ndg == 14 && strcmp(dpath, lst.digits_path)) {  // fetched by the fetch thread (job 7)
+      snprintf(lst.digits_path, sizeof lst.digits_path, "%s", dpath);
+      free(lst.digits), lst.digits = NULL;
+      lst.dh = dg[0], lst.dbase = dg[1];
+      for (int i = 0; i < 11; i++) lst.dcw[i] = dg[2 + i];
+    }
+    if (from_page) {
+      snprintf(lst.pg_id, sizeof lst.pg_id, "%s", np_id), lst.pg_playing = np_playing, lst.pg_set = 1;
+    } else if (lst.pg_set && (strcmp(lst.pg_id, np_id) || lst.pg_playing != np_playing)) {
+      snprintf(lst.pg_id, sizeof lst.pg_id, "%s", np_id), lst.pg_playing = np_playing;
+      page_slot("music")->at = 0, kick = 1;
+      logf_("music: %s %s, redrawing the page", np_id, np_playing ? "playing" : "paused");
+    }
+  }
+  if (mode != list_mode) return (void)pthread_mutex_unlock(&mu);  // switched while asking; this answer is stale
+  if (strcmp(id, lst.id) || strcmp(tile, lst.tile) || strcmp(settings_q, lst.q) || box[2] != lst.w || box[4] != lst.rowh || box[5] != lst.per) {
+    list_drop_tiles();
+    logf_("list: %s, %d rows, playing %d", *id ? id : "none", rows, cur);
+  }
+  lst.x = box[0], lst.y = box[1], lst.w = box[2], lst.h = box[3], lst.rowh = box[4], lst.per = box[5];
+  hexrgb(c1, lst.card), hexrgb(c2, lst.hl), hexrgb(c3, lst.bar);
+  snprintf(lst.id, sizeof lst.id, "%s", id);
+  snprintf(lst.tile, sizeof lst.tile, "%s", tile);
+  snprintf(lst.pick, sizeof lst.pick, "%s", pick);
+  lst.hx = head[0], lst.hy = head[1], lst.hw = head[2], lst.hh = head[3];
+  snprintf(lst.q, sizeof lst.q, "%s", settings_q);
+  lst.n = rows, lst.cur = cur < rows ? cur : -1, lst.tile_retry = 0;
+  lst.gen++;
+  pthread_mutex_unlock(&mu);
+}
+
+static int list_has_tile(int t) {  // call with mu held
+  for (int i = 0; i < LTILES; i++)
+    if (lst.tl[i].rgb && lst.tl[i].t == t) return 1;
+  return 0;
+}
+
+// The wanted tile to fetch next (nearest the view first), or -1. Call with mu held.
+static int list_missing_tile(void) {
+  if (!lst.n || lst.lo < 0 || now_s() < lst.tile_retry) return -1;
+  int mid = (lst.lo + lst.hi) / 2;
+  for (int d = 0; d <= lst.hi - lst.lo; d++)
+    for (int s = -1; s <= 1; s += 2) {
+      int t = mid + s * d;
+      if (t >= lst.lo && t <= lst.hi && !list_has_tile(t)) return t;
+    }
+  return -1;
+}
+
+static void list_tile_fetch(int t) {
+  char path[420], id[48];
+  pthread_mutex_lock(&mu);
+  snprintf(path, sizeof path, "%s&t=%d%s", lst.tile, t, lst.q);
+  snprintf(id, sizeof id, "%s", lst.id);
+  int want_w = lst.w, want_h = lst.rowh * lst.per;
+  pthread_mutex_unlock(&mu);
+  int w, h;
+  uint8_t *img = get_png(path, 3, &w, &h);
+  pthread_mutex_lock(&mu);
+  if (!img || w != want_w || h != want_h || strcmp(id, lst.id)) {
+    if (img && strcmp(id, lst.id) == 0) logf_("list tile %d: %dx%d, expected %dx%d", t, w, h, want_w, want_h);
+    free(img);
+    if (!strcmp(id, lst.id)) lst.tile_retry = now_s() + 5;
+  } else {
+    int slot = -1, far = -1, mid = (lst.lo + lst.hi) / 2;
+    for (int i = 0; i < LTILES && slot < 0; i++) if (!lst.tl[i].rgb) slot = i;
+    for (int i = 0; slot < 0 && i < LTILES; i++)  // evict the tile farthest from the view
+      if (far < 0 || abs(lst.tl[i].t - mid) > abs(lst.tl[far].t - mid)) far = i;
+    if (slot < 0) slot = far, free(lst.tl[slot].rgb);
+    lst.tl[slot].t = t, lst.tl[slot].rgb = img;
+    lst.gen++;
+  }
+  pthread_mutex_unlock(&mu);
+}
+
+// Paint the list at scroll offset `scroll` (px from the top; call with mu held).
+static void list_paint(int scroll) {
+  if (!lst.n || lst.w <= 0) return;
+  int th = lst.rowh * lst.per, total = lst.n * lst.rowh;
+  uint32_t card = pack(lst.card[0], lst.card[1], lst.card[2]), hl = pack(lst.hl[0], lst.hl[1], lst.hl[2]);
+  const uint8_t *tile = NULL;
+  int tile_t = -2;
+  for (int y = 0; y < lst.h; y++) {
+    int cy = scroll + y, row = cy / lst.rowh, t = cy / th;
+    if (t != tile_t) {
+      tile_t = t, tile = NULL;
+      for (int i = 0; i < LTILES; i++)
+        if (lst.tl[i].rgb && lst.tl[i].t == t) tile = lst.tl[i].rgb;
+    }
+    int px = lst.x, py = lst.y + y;
+    if (cy >= total || !tile) {
+      for (int x = 0; x < lst.w; x++) plot(px + x, py, card);
+      continue;
+    }
+    const uint8_t *s = tile + (size_t)(cy - t * th) * lst.w * 3;
+    if (row == lst.cur && (cy % lst.rowh) < lst.rowh - 1) {  // playing: accent bar, then a light tint
+      for (int x = 0; x < 4; x++) plot(px + x, py, hl);
+      for (int x = 4; x < lst.w; x++) {
+        const uint8_t *p = s + x * 3;
+        plot(px + x, py, pack((uint8_t)((p[0] * 215 + lst.hl[0] * 41) >> 8), (uint8_t)((p[1] * 215 + lst.hl[1] * 41) >> 8), (uint8_t)((p[2] * 215 + lst.hl[2] * 41) >> 8)));
+      }
+    } else {
+      for (int x = 0; x < lst.w; x++, s += 3) plot(px + x, py, pack(s[0], s[1], s[2]));
+    }
+  }
+  if (total > lst.h) {  // scrollbar
+    int bh = lst.h * lst.h / total, track = lst.h - 12;
+    if (bh < 28) bh = 28;
+    int by = 6 + (int)((long long)(track - bh) * scroll / (total - lst.h));
+    fill(lst.x + lst.w - 8, lst.y + by, 4, bh, lst.bar[0], lst.bar[1], lst.bar[2]);
+  }
+}
+
+static void digits_fetch(void) {
+  char path[120];
+  pthread_mutex_lock(&mu);
+  snprintf(path, sizeof path, "%s", lst.digits_path);
+  pthread_mutex_unlock(&mu);
+  int w, h;
+  uint8_t *img = get_png(path, 4, &w, &h);
+  pthread_mutex_lock(&mu);
+  if (img && !strcmp(path, lst.digits_path) && h == lst.dh) free(lst.digits), lst.digits = img, lst.dw = w, lst.npgen++;
+  else free(img), lst.np_due = now_s() + 10;
+  pthread_mutex_unlock(&mu);
+}
+
+// Where the player is now, in ms (call with mu held).
+static int np_pos(double t) {
+  double p = lst.np_prog + (lst.np_playing ? (t - lst.np_at) * 1000 : 0);
+  return p < 0 ? 0 : p > lst.np_dur ? lst.np_dur : (int)p;
+}
+
+// Copy a box of the page back to the screen (erases what the device drew there).
+static void restore(const page_t *p, int x0, int y0, int w, int h) {
+  for (int y = y0; y < y0 + h && y < p->h; y++)
+    for (int x = x0; x < x0 + w && x < p->w; x++) {
+      const uint8_t *s = p->rgb + ((size_t)y * p->w + x) * 3;
+      plot(x, y, pack(s[0], s[1], s[2]));
+    }
+}
+
+// Progress bar fill and elapsed time at position pos_ms over the page p (call with mu held).
+static void np_paint(const page_t *p, int pos_ms) {
+  if (!lst.bw || !p->rgb || strcmp(lst.np_id, "-") == 0 || lst.np_dur <= 0) return;
+  restore(p, lst.bx, lst.by, lst.bw, lst.bh);
+  int fw = (int)((long long)lst.bw * pos_ms / lst.np_dur), r = lst.bh / 2;
+  if (fw > 0 && fw < lst.bh) fw = lst.bh;
+  const uint8_t *c = lst.np_playing ? lst.fillc : lst.pausedc;
+  for (int y = 0; y < lst.bh; y++) {  // rounded ends
+    double dy = y + 0.5 - lst.bh / 2.0;
+    int in = r - (int)(sqrt((double)r * r - dy * dy) + 0.5);
+    for (int x = in; x < fw - in; x++) plot(lst.bx + x, lst.by + y, pack(c[0], c[1], c[2]));
+  }
+  if (!lst.digits || !lst.dh) return;
+  int top = lst.cy - lst.dbase, s = pos_ms / 1000;
+  char txt[16];
+  snprintf(txt, sizeof txt, "%d:%02d", s / 60, s % 60);
+  restore(p, lst.cx, top, 7 * lst.dcw[0] + lst.dcw[10], lst.dh);
+  int x = lst.cx;
+  for (const char *q = txt; *q; q++) {
+    int k = *q == ':' ? 10 : *q - '0', sx = 0;
+    if (k < 0 || k > 10) continue;
+    for (int i = 0; i < k; i++) sx += lst.dcw[i];
+    for (int y = 0; y < lst.dh && top + y < p->h; y++)
+      for (int xx = 0; xx < lst.dcw[k] && x + xx < p->w; xx++) {
+        const uint8_t *g = lst.digits + ((size_t)y * lst.dw + sx + xx) * 4, *b = p->rgb + ((size_t)(top + y) * p->w + x + xx) * 3;
+        if (!g[3]) continue;
+        uint8_t o[3];
+        for (int j = 0; j < 3; j++) o[j] = (uint8_t)((b[j] * (255 - g[3]) + g[j] * g[3] + 127) / 255);
+        plot(x + xx, top + y, pack(o[0], o[1], o[2]));
+      }
+    x += lst.dcw[k];
+  }
+}
+
+// ---------------------------------------------------------------- launch pad
+// A tap on a Launch tile goes straight to the Mac's helper (GET /run?id=ID&key=...); the tile
+// tints while it is sent, then green (ran) or red (failed). Guarded by mu.
+static struct { int x, y, w, h, state; double until; } lp;  // state: 0 none, 1 sending, 2 ok, 3 failed
+static char pending_launch[28];
+
+// Tint a rounded box of page p toward rgb c by a/256 (call with mu held).
+static void tint(const page_t *p, int x0, int y0, int w, int h, int r, const uint8_t *c, int a) {
+  for (int y = 0; y < h && y0 + y < p->h; y++) {
+    int in = 0;
+    if (r && (y < r || y >= h - r)) {
+      double dy = (y < r ? r - y : y - (h - r) + 1) - 0.5;
+      in = (int)(r - sqrt((double)r * r - dy * dy) + 0.5);
+    }
+    for (int x = in; x < w - in && x0 + x < p->w; x++) {
+      const uint8_t *s = p->rgb + ((size_t)(y0 + y) * p->w + x0 + x) * 3;
+      plot(x0 + x, y0 + y, pack((uint8_t)((s[0] * (256 - a) + c[0] * a) >> 8), (uint8_t)((s[1] * (256 - a) + c[1] * a) >> 8), (uint8_t)((s[2] * (256 - a) + c[2] * a) >> 8)));
+    }
+  }
+}
+
+static void lp_paint(const page_t *p) {  // call with mu held
+  static const uint8_t blue[3] = {74, 168, 255}, green[3] = {52, 211, 153}, red[3] = {248, 113, 113};
+  if (!p->rgb || lp.w <= 0) return;
+  if (lp.state == 0) restore(p, lp.x, lp.y, lp.w, lp.h);
+  else tint(p, lp.x, lp.y, lp.w, lp.h, lp.w < 120 ? lp.w * 9 / 40 : 20, lp.state == 1 ? blue : lp.state == 2 ? green : red, lp.state == 1 ? 90 : 130);
+}
+
+static void launch_send(void) {
+  char id[28], h[48], pt[8], path[64];
+  pthread_mutex_lock(&mu);
+  snprintf(id, sizeof id, "%s", pending_launch), pending_launch[0] = 0;
+  snprintf(h, sizeof h, "%s", launch_host), snprintf(pt, sizeof pt, "%s", launch_port);
+  pthread_mutex_unlock(&mu);
+  snprintf(path, sizeof path, "/run?id=%s", id);
+  size_t n;
+  uint8_t *r = *h ? http_get_at(h, pt, path, &n, 8) : NULL;
+  logf_("launch %s on %s:%s: %s", id, h, pt, r ? "ok" : "failed");
+  free(r);
+  pthread_mutex_lock(&mu);
+  lp.state = r ? 2 : 3, lp.until = now_s() + (r ? 0.6 : 1.5);
+  pthread_mutex_unlock(&mu);
+}
+
+// Switch the Music list (0 tracks, 1 playlists): blank it now, refetch the page (its card header
+// says which list) and the list. Call with mu held.
+static void list_switch(int mode) {
+  list_mode = mode;
+  list_drop_tiles();
+  if (lst.n && lst.w > 0) fill(lst.x, lst.y, lst.w, lst.h, lst.card[0], lst.card[1], lst.card[2]), present();
+  lst.n = 0, lst.id[0] = 0, lst.pick[0] = 0, lst.gen++;
+  page_slot("music")->at = 0;
+  kick = 1;
 }
 
 // ---------------------------------------------------------------- radar
@@ -832,7 +1174,7 @@ static void *fetcher(void *arg) {
   double layout_at = now_s() + 600, prefetch_at = 0;
   for (;;) {
     char cur[24], other[24] = "";
-    int job = 0;  // 1 page on screen, 2 radar, 3 prefetch another page, 4 layout
+    int job = 0, tile = -1;  // 1 page on screen, 2 radar, 3 prefetch another page, 4 layout, 5 act, 6 list tile
     pthread_mutex_lock(&mu);
     while (!job) {
       double t = now_s();
@@ -840,11 +1182,16 @@ static void *fetcher(void *arg) {
       page_t *p = page_slot(cur);
       int on_radar = !strcmp(cur, "radar");
       if (*pending_act) job = 5;
+      else if (*pending_launch) job = 9;
       else if (kick || (t >= p->retry && (!p->rgb || t - p->at >= page_refresh(cur)))) job = 1;
+      else if (!strcmp(cur, "music") && (tile = list_missing_tile()) >= 0) job = 6;
+      else if (!strcmp(cur, "music") && *lst.digits_path && !lst.digits && t >= lst.np_due) job = 7;
+      else if (!strcmp(cur, "music") && p->rgb && t >= lst.np_due) job = 8;
       else if (t >= rad.retry && (!rad.n || t - rad.at >= (on_radar ? 120 : 300))) job = 2;
       else if (t >= layout_at) job = 4;
       else if (t >= prefetch_at) {
         for (int i = 0; i < ntaps && !*other; i++) {
+          if (strchr(taps[i].page, ':')) continue;  // an action (set:, act:, launch:...), not a page
           page_t *q = page_slot(taps[i].page);
           if (strcmp(q->name, cur) && t >= q->retry && (!q->rgb || t - q->at >= 60)) snprintf(other, sizeof other, "%s", q->name);
         }
@@ -857,21 +1204,23 @@ static void *fetcher(void *arg) {
         pthread_cond_timedwait(&wake, &mu, &ts);
       }
     }
-    char act[24] = "";
+    char act[sizeof pending_act] = "";
     if (job == 5) snprintf(act, sizeof act, "%s", pending_act), pending_act[0] = 0;
-    else kick = 0;
+    else if (job != 9) kick = 0;
     pthread_mutex_unlock(&mu);
 
     if (job == 5) {  // e.g. Spotify play/pause: send it, then refresh the page it came from
-      char path[64];
-      snprintf(path, sizeof path, "/spotify/act?do=%s", act);
+      char path[300];
+      if (act[0] == '/') snprintf(path, sizeof path, "%s", act);
+      else snprintf(path, sizeof path, "/spotify/act?do=%s", act);
       size_t n;
       uint8_t *r = http_get(path, &n);
       logf_("act %s: %s", act, r ? "ok" : "failed");
       free(r);
-      usleep(400 * 1000);  // let the player state settle
+      usleep(250 * 1000);  // let the player state settle
+      list_fetch(0);       // redraws the page if the track or play state changed
       pthread_mutex_lock(&mu);
-      kick = 1;
+      lst.np_due = now_s() + 1;  // and look again shortly (Spotify can be slow to switch)
       pthread_mutex_unlock(&mu);
       continue;
     }
@@ -887,6 +1236,12 @@ static void *fetcher(void *arg) {
         if (moved) break;
         ok = fetch_page(cur) == 0;
       }
+      if (ok && !strcmp(cur, "music")) {
+        list_fetch(1);
+        pthread_mutex_lock(&mu);
+        lst.np_due = now_s() + 2;
+        pthread_mutex_unlock(&mu);
+      }
       pthread_mutex_lock(&mu);
       if (!strcmp(cur, want)) bad = !ok;
       if (!ok) page_slot(cur)->retry = now_s() + 10;
@@ -899,13 +1254,45 @@ static void *fetcher(void *arg) {
         pthread_mutex_lock(&mu);
         page_slot(other)->retry = now_s() + 30;
         pthread_mutex_unlock(&mu);
+      } else if (!strcmp(other, "music")) {
+        list_fetch(1);
       }
+    } else if (job == 6) {
+      list_tile_fetch(tile);
+    } else if (job == 9) {
+      launch_send();
+      continue;
+    } else if (job == 7) {
+      digits_fetch();
+    } else if (job == 8) {  // poll the player (cheap) instead of redrawing the page
+      pthread_mutex_lock(&mu);
+      lst.np_due = now_s() + 2;
+      pthread_mutex_unlock(&mu);
+      list_fetch(0);
     } else {
       layout_at = now_s() + (ntaps ? 600 : 30);
       load_layout();
     }
   }
   return NULL;
+}
+
+// Screen brightness from the "bright" setting (percent, 0 = Night): the panel backlight through
+// the sunxi disp driver, as the stock app does (DISP_LCD_SET_BRIGHTNESS, {screen, level}; it never
+// goes below 12). Night also darkens the picture. If the driver refuses, dim the picture instead.
+#define DISP_LCD_SET_BRIGHTNESS 0x102
+static void backlight(void) {  // call with mu held (reads settings_q)
+  const char *p = strstr(settings_q, "&bright=");
+  if (!p) return;
+  int pct = atoi(p + 8);
+  if (pct < 0) pct = 0;
+  if (pct > 100) pct = 100;
+  unsigned long a[4] = {0, (unsigned long)(12 + 243 * pct / 100), 0, 0};
+  int fd = open("/dev/disp", O_RDWR), ok = fd >= 0 && ioctl(fd, DISP_LCD_SET_BRIGHTNESS, a) == 0;
+  if (!ok) logf_("backlight: %s; dimming the picture instead", strerror(errno));
+  if (fd >= 0) close(fd);
+  sw_dim = ok ? (pct == 0 ? 150 : 256) : 64 + 192 * pct / 100;
+  logf_("brightness %d%% (backlight %lu, picture %d/256)", pct, ok ? a[1] : 0, sw_dim);
 }
 
 static const char *tap_page_locked(int x, int y, const char *cur, char *out, size_t n) {
@@ -941,24 +1328,75 @@ int main(int argc, char **argv) {
     snprintf(key_q, sizeof key_q, "&key=%s", key);
   snprintf(settings_sd, sizeof settings_sd, "%s/dash/settings", sd);
   settings_load();
+  backlight();
   load_layout();
   pthread_t th;
   if (pthread_create(&th, NULL, fetcher, NULL)) return logf_("pthread_create failed"), 1;
 
   char page[24] = "weather";
-  unsigned shown_gen = 0, shown_rgen = 0;
+  unsigned shown_gen = 0, shown_rgen = 0, shown_lgen = 0, shown_npgen = 0;
+  int shown_np = -1;  // progress shown: seconds * 4096 + bar pixels
+  int shown_lp = 0;   // launch tile flash state on screen
   int shown_bad = -1, rcur = 0, need = 1;
   double rnext = 0;
+  // Playlist scrolling (main thread): position, fling speed, finger state.
+  struct {
+    double pos, vel, target, vy, lastt, frame_t, touched;
+    int anim, armed, dragging, sy, lasty, shown, cur;
+    double spos;
+    char id[48];
+  } ls = {.shown = -1, .cur = -2, .touched = -1e9};
   for (;;) {
     double t = now_s();
     pthread_mutex_lock(&mu);
     page_t *p = page_slot(page);
-    int on_radar = !strcmp(page, "radar");
-    if (p->rgb && (need || p->gen != shown_gen || bad != shown_bad || (on_radar && rad.gen != shown_rgen))) {
+    int on_radar = !strcmp(page, "radar"), on_music = !strcmp(page, "music"), on_launch = !strcmp(page, "launch");
+    int lmax = lst.n * lst.rowh - lst.h;
+    if (lmax < 0) lmax = 0;
+    if (on_music && lst.n) {
+      double dt = ls.frame_t ? t - ls.frame_t : 0;
+      if (dt > 0.1) dt = 0.1;
+      if (strcmp(ls.id, lst.id)) {  // another playlist: start at the playing row
+        snprintf(ls.id, sizeof ls.id, "%s", lst.id);
+        ls.pos = lst.cur > 0 ? lst.cur * lst.rowh - lst.h / 3 : 0, ls.cur = lst.cur, ls.vel = 0, ls.anim = 0;
+      } else if (lst.cur != ls.cur) {  // new song: follow it unless the list was touched lately
+        ls.cur = lst.cur;
+        if (lst.cur >= 0 && !ls.dragging && t - ls.touched > 15) ls.target = lst.cur * lst.rowh - lst.h / 3, ls.anim = 1, ls.vel = 0;
+      }
+      if (ls.anim) {
+        if (ls.target < 0) ls.target = 0;
+        if (ls.target > lmax) ls.target = lmax;
+        ls.pos += (ls.target - ls.pos) * (dt > 0 ? 1 - exp(-dt * 12) : 0.3);
+        if (fabs(ls.target - ls.pos) < 1) ls.pos = ls.target, ls.anim = 0;
+      } else if (ls.vel && !ls.dragging) {  // fling, slowing down
+        ls.pos += ls.vel * dt;
+        ls.vel *= exp(-dt * 3.0);
+        if (fabs(ls.vel) < 25 || ls.pos <= 0 || ls.pos >= lmax) ls.vel = 0;
+      }
+      if (ls.pos < 0) ls.pos = 0;
+      if (ls.pos > lmax) ls.pos = lmax;
+      int th = lst.rowh * lst.per, lo = ((int)ls.pos - lst.h) / th, hi = ((int)ls.pos + 2 * lst.h) / th;
+      if (lo < 0) lo = 0;
+      if (hi > (lst.n - 1) / lst.per) hi = (lst.n - 1) / lst.per;
+      if (lo != lst.lo || hi != lst.hi) {
+        lst.lo = lo, lst.hi = hi;
+        pthread_cond_signal(&wake);
+      }
+      ls.frame_t = t;
+    } else {
+      ls.frame_t = 0;
+    }
+    int moving = ls.dragging || ls.vel || ls.anim;
+    if (p->rgb && (need || (p->gen != shown_gen && !moving) || bad != shown_bad || (on_radar && rad.gen != shown_rgen))) {
       blit_rgb(p->rgb, p->w > LW ? LW : p->w, p->h > LH ? LH : p->h);
       if (on_radar && rad.n) {
         if (rad.gen != shown_rgen) rcur = rad.n - 1, rnext = t + 2.0;  // start on the newest
         radar_paint(rcur);
+      }
+      if (on_launch) lp_paint(p), shown_lp = lp.state;
+      if (on_music) {
+        list_paint((int)ls.pos), ls.shown = (int)ls.pos, shown_lgen = lst.gen;
+        np_paint(p, np_pos(t)), shown_np = -1, shown_npgen = lst.npgen;
       }
       status_dot(bad);
       present();
@@ -968,41 +1406,123 @@ int main(int argc, char **argv) {
       radar_paint(rcur);
       present();
       rnext = t + (rcur == rad.n - 1 ? (frame_ms > 2000 ? frame_ms : 2000) : frame_ms) / 1000.0;
+    } else if (on_launch && p->rgb && (lp.state != shown_lp || (lp.state >= 2 && t >= lp.until))) {
+      if (lp.state >= 2 && t >= lp.until) lp.state = 0;
+      lp_paint(p);
+      present();
+      shown_lp = lp.state;
+    } else if (on_music && p->rgb) {
+      int dirty = 0;
+      if (lst.n && ((int)ls.pos != ls.shown || lst.gen != shown_lgen)) {
+        list_paint((int)ls.pos), dirty = 1;
+        ls.shown = (int)ls.pos, shown_lgen = lst.gen;
+      }
+      if (lst.bw && lst.np_dur > 0) {  // the clock ticks and the bar grows here, not on the Worker
+        int pos = np_pos(t), key = pos / 1000 * 4096 + (int)((long long)lst.bw * pos / lst.np_dur);
+        if (key != shown_np || lst.npgen != shown_npgen) np_paint(p, pos), dirty = 1, shown_np = key, shown_npgen = lst.npgen;
+      }
+      if (dirty) present();
     }
+    int lx = lst.x, ly = lst.y, lw = lst.w, lh = lst.h, in_list = on_music && lst.n > 0;
     pthread_mutex_unlock(&mu);
 
     sd_check(sd);
-    int wait_ms = 1000;
+    int wait_ms = moving ? 16 : (on_music && lst.np_playing) || (on_launch && lp.state) ? 100 : 1000;
     if (on_radar && rad.n) {
       int r = (int)((rnext - now_s()) * 1000);
       wait_ms = r < 0 ? 0 : r < wait_ms ? r : wait_ms;
     }
     struct pollfd pf = {.fd = ts.fd, .events = POLLIN};
     if (ts.fd >= 0 && poll(&pf, 1, wait_ms) > 0) {
-      int x, y;
-      char pg[40] = "";
-      if (touch_read(&x, &y) && tap_page_locked(x, y, page, pg, sizeof pg) && !strncmp(pg, "set:", 4)) {
-        pthread_mutex_lock(&mu);
-        if (settings_set(pg + 4)) {  // every stored page and the radar labels are now stale
-          for (int i = 0; i < npages; i++) pages[i].at = 0, pages[i].retry = 0;
-          rad.at = 0, rad.retry = 0;
-          kick = 1;
-          pthread_cond_signal(&wake);
+      int x = 0, y = 0, ev = touch_events(&x, &y);
+      double tn = now_s();
+      int inside = in_list && x >= lx && x < lx + lw && y >= ly && y < ly + lh;
+      if (ev & TOUCH_DOWN) {
+        // armed 1: may become a drag or a tap on a row; 2: this touch stopped a fling (no tap)
+        ls.armed = inside ? (ls.vel || ls.anim ? 2 : 1) : 0;
+        ls.dragging = 0, ls.sy = ls.lasty = y, ls.spos = ls.pos, ls.lastt = tn, ls.vy = 0;
+        if (inside) ls.vel = 0, ls.anim = 0, ls.touched = tn;
+      }
+      if ((ev & TOUCH_MOVE) && ls.armed) {
+        if (!ls.dragging && abs(y - ls.sy) > 12) ls.dragging = 1;
+        if (ls.dragging) {
+          ls.pos = ls.spos - (y - ls.sy);
+          double dt = tn - ls.lastt;
+          if (dt > 0.008) ls.vy = 0.6 * (-(y - ls.lasty) / dt) + 0.4 * ls.vy, ls.lasty = y, ls.lastt = tn;
         }
-        pthread_mutex_unlock(&mu);
-      } else if (!strncmp(pg, "act:", 4)) {
-        pthread_mutex_lock(&mu);
-        if (strspn(pg + 4, "abcdefghijklmnopqrstuvwxyz") == strlen(pg + 4)) snprintf(pending_act, sizeof pending_act, "%s", pg + 4);
-        pthread_cond_signal(&wake);
-        pthread_mutex_unlock(&mu);
-      } else if (*pg && strncmp(pg, "set:", 4) && strcmp(pg, page)) {
-        snprintf(page, sizeof page, "%s", pg);
-        pthread_mutex_lock(&mu);
-        snprintf(want, sizeof want, "%s", page);
-        kick = 1, bad = 0;
-        pthread_cond_signal(&wake);
-        pthread_mutex_unlock(&mu);
-        need = 1, shown_rgen = 0;  // the stored copy goes up at once; a fresh one follows
+        ls.touched = tn;
+      }
+      if (ev & TOUCH_UP) {
+        if (ls.dragging) {  // let go: keep going if the finger was still moving
+          ls.vel = tn - ls.lastt < 0.1 && fabs(ls.vy) > 150 ? (ls.vy > 6000 ? 6000 : ls.vy < -6000 ? -6000 : ls.vy) : 0;
+          ls.dragging = ls.armed = 0, ls.touched = tn;
+        } else if (ls.armed) {  // a tap on a row: play it
+          int pick = ls.armed == 1;
+          ls.armed = 0;
+          pthread_mutex_lock(&mu);
+          int row = ((int)ls.pos + y - lst.y) / lst.rowh;
+          if (pick && lst.n && *lst.pick && row >= 0 && row < lst.n) {
+            snprintf(pending_act, sizeof pending_act, "%s&i=%d", lst.pick, row);
+            logf_("list pick %d (%s)", row, list_mode ? "playlist" : "track");
+            if (list_mode) {  // a playlist: start it and go back to its tracks
+              list_switch(0);
+            } else {
+              lst.cur = ls.cur = row, lst.gen++;  // show it at once; list.txt confirms
+            }
+            pthread_cond_signal(&wake);
+          }
+          ls.vel = 0;
+          pthread_mutex_unlock(&mu);
+        } else {
+          char pg[40] = "";
+          if (tap_page_locked(x, y, page, pg, sizeof pg) && !strncmp(pg, "set:", 4)) {
+            pthread_mutex_lock(&mu);
+            if (!strncmp(pg + 4, "bright=", 7)) {  // brightness: now, and redraw what's on screen
+              if (settings_set(pg + 4)) backlight(), kick = 1, need = 1, pthread_cond_signal(&wake);
+            } else if (settings_set(pg + 4)) {  // every stored page and the radar labels are now stale
+              for (int i = 0; i < npages; i++) pages[i].at = 0, pages[i].retry = 0;
+              rad.at = 0, rad.retry = 0;
+              kick = 1;
+              pthread_cond_signal(&wake);
+            }
+            pthread_mutex_unlock(&mu);
+          } else if (!strncmp(pg, "launch:", 7)) {
+            pthread_mutex_lock(&mu);
+            for (int i = 0; i < ntaps; i++)  // the tile's box, for the flash
+              if (!strcmp(taps[i].page, pg) && x >= taps[i].x && x < taps[i].x + taps[i].w && y >= taps[i].y && y < taps[i].y + taps[i].h)
+                lp.x = taps[i].x, lp.y = taps[i].y, lp.w = taps[i].w, lp.h = taps[i].h;
+            if (launch_icon > 0 && launch_icon < lp.w)  // just the icon
+              lp.x += (lp.w - launch_icon) / 2, lp.y += launch_icon_top, lp.w = lp.h = launch_icon;
+            if (!*pending_launch && strspn(pg + 7, "abcdefghijklmnopqrstuvwxyz0123456789_-") == strlen(pg + 7)) {
+              snprintf(pending_launch, sizeof pending_launch, "%s", pg + 7);
+              lp.state = 1, lp.until = tn + 10;
+              pthread_cond_signal(&wake);
+            }
+            pthread_mutex_unlock(&mu);
+          } else if (!strcmp(pg, "list:toggle")) {
+            pthread_mutex_lock(&mu);
+            list_switch(!list_mode);
+            pthread_cond_signal(&wake);
+            pthread_mutex_unlock(&mu);
+            ls.id[0] = 0, ls.touched = -1e9;  // start the other list at its playing row
+          } else if (!strncmp(pg, "act:", 4)) {
+            pthread_mutex_lock(&mu);
+            if (strspn(pg + 4, "abcdefghijklmnopqrstuvwxyz") == strlen(pg + 4)) snprintf(pending_act, sizeof pending_act, "%s", pg + 4);
+            if (!strcmp(pg + 4, "toggle") && lst.np_dur > 0)  // stop or start the clock now; the poll confirms
+              lst.np_prog = np_pos(tn), lst.np_at = tn, lst.np_playing = !lst.np_playing, lst.npgen++;
+            pthread_cond_signal(&wake);
+            pthread_mutex_unlock(&mu);
+          } else if (*pg && strcmp(pg, page)) {
+            snprintf(page, sizeof page, "%s", pg);
+            pthread_mutex_lock(&mu);
+            snprintf(want, sizeof want, "%s", page);
+            kick = 1, bad = 0;
+            pthread_cond_signal(&wake);
+            pthread_mutex_unlock(&mu);
+            need = 1, shown_rgen = 0;  // the stored copy goes up at once; a fresh one follows
+            if (!strcmp(page, "music") && tn - ls.touched > 15) ls.cur = -2;  // back on Music: show the playing row
+          }
+        }
       }
     } else if (ts.fd < 0) {
       usleep(wait_ms * 1000);

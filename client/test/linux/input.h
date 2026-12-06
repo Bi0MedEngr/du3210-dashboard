@@ -3,6 +3,8 @@
 #include <sys/time.h>
 struct input_event { struct timeval time; uint16_t type, code; int32_t value; };
 struct input_absinfo { int32_t value, minimum, maximum, fuzz, flat, resolution; };
+#define EV_SYN 0
+#define SYN_REPORT 0
 #define EV_KEY 1
 #define EV_ABS 3
 #define BTN_TOUCH 0x14a

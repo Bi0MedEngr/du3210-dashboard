@@ -26,11 +26,11 @@ import gothicR from "../../fonts/UnifrakturMaguntia-Regular.ttf";
 import gothicB from "../../fonts/UnifrakturMaguntia-Bold.ttf";
 import neonR from "../../fonts/Monoton-Regular.ttf";
 import neonB from "../../fonts/Monoton-Bold.ttf";
-import { renderSVG, ALL_PAGES, FONTS, tapTargets, RADAR, radarLabelsSVG } from "../../dashboard.mjs";
+import { renderSVG, ALL_PAGES, FONTS, tapTargets, RADAR, radarLabelsSVG, LIST, LIST_COLORS, listTileSVG, trackRows, playlistTileRows, NP, NP_COLORS, digitCells, digitsSVG, launchTiles, LAUNCH_MAX, LAUNCH } from "../../dashboard.mjs";
 import { resolveConfig, getWeather, buildData, SAMPLE, buildClaude, radarCapsUrl, radarFrameUrl, radarTimes, radarLabel, RADAR_TIME } from "../../data.mjs";
 import radarBasePng from "../assets/radar_base.png";
 import RADAR_AREA from "../assets/radar_area.json";
-import { spotifyRoute, nowPlaying } from "./spotify.js";
+import { spotifyRoute, nowPlaying, playingList, listTracks, playlistRows, playlistsList, playerState, npLine } from "./spotify.js";
 
 // Subset fonts (tools/make_fonts.py); DejaVu Sans is always loaded as the fallback.
 const FONT_FILES = {
@@ -84,6 +84,98 @@ function same(a, b) {
 // Optional gate for the usage data: only enforced when the DASH_KEY secret is set.
 const keyOk = (url, env) => !env.DASH_KEY || same(url.searchParams.get("key") || "", env.DASH_KEY);
 
+// ---- launch pad: the Mac helper (launchpad/launchpad.py) registers {name, ip, port, buttons}
+// every minute; the page shows the buttons, and /layout.txt (v5) gives the device the tiles
+// ("launch:ID") and where to send taps ("! launch IP PORT"). The device talks to the Mac directly.
+const K_LAUNCH = "launch:cfg";
+const LAUNCH_ICON_IDS = ["app", "folder", "link", "terminal", "moon", "mic", "lock", "power", "bolt", "play", "home", "star", "mail", "code", "camera", "sparkle", "grid", "timer"];
+async function launchRegister(request, url, env) {
+  const text = (b, status = 200) => new Response(b + "\n", { status, headers: { "content-type": "text/plain" } });
+  if (request.method !== "POST") return text("POST only", 405);
+  if (!env.DASH_KEY || !keyOk(url, env)) return text("unauthorized", 401);
+  let j;
+  try { j = await request.json(); } catch { return text("bad json", 400); }
+  const ip = String(j.ip || ""), port = Number(j.port);
+  // Only private LAN addresses: the device will connect there.
+  if (!/^(10\.\d+|192\.168|172\.(1[6-9]|2\d|3[01]))\.\d+\.\d+$/.test(ip) || !Number.isInteger(port) || port < 1024 || port > 65535) return text("bad address", 400);
+  const buttons = (Array.isArray(j.buttons) ? j.buttons : []).slice(0, LAUNCH_MAX).filter((b) => /^[a-z0-9_-]{1,24}$/.test(b && b.id)).map((b) => ({
+    id: b.id, label: String(b.label || b.id).slice(0, 32), icon: LAUNCH_ICON_IDS.includes(b.icon) ? b.icon : "app",
+    ...(/^#[0-9a-fA-F]{6}$/.test(b.color || "") ? { color: b.color } : {}),
+    ...(/^[0-9a-f]{12}$/.test(b.logo || "") ? { logo: b.logo, logo_kind: ["web", "file"].includes(b.logo_kind) ? b.logo_kind : "app" } : {}),
+  }));
+  const cfg = { at: Date.now(), name: String(j.name || "Mac").slice(0, 32), ip, port, buttons };
+  const old = await env.DASH_KV.get(K_LAUNCH, "json").catch(() => null);
+  // KV writes are limited (1000/day free): rewrite only on a change, or to refresh "seen" every 10 min.
+  const same = old && JSON.stringify({ ...old, at: 0 }) === JSON.stringify({ ...cfg, at: 0 });
+  if (!same || Date.now() - old.at > 600000) await env.DASH_KV.put(K_LAUNCH, JSON.stringify(cfg));
+  LAUNCH_SEEN.at = Date.now();
+  // Ask for the logos we don't have (the helper uploads each once, by hash).
+  const logos = (await env.DASH_KV.get(K_LOGOS, "json").catch(() => null)) || {};
+  const need = buttons.filter((b) => b.logo && (!logos[b.id] || logos[b.id].h !== b.logo)).map((b) => b.id);
+  return new Response(JSON.stringify({ ok: true, need }), { headers: { "content-type": "application/json" } });
+}
+
+// POST /launch/logo?id=&h=&kind=&key=  body: PNG (<= 64 KB). All logos live in one KV value.
+const K_LOGOS = "launch:logos";
+async function launchLogo(request, url, env) {
+  const text = (b, status = 200) => new Response(b + "\n", { status, headers: { "content-type": "text/plain" } });
+  if (request.method !== "POST") return text("POST only", 405);
+  if (!env.DASH_KEY || !keyOk(url, env)) return text("unauthorized", 401);
+  const id = url.searchParams.get("id") || "", h = url.searchParams.get("h") || "";
+  if (!/^[a-z0-9_-]{1,24}$/.test(id) || !/^[0-9a-f]{12}$/.test(h)) return text("bad id", 400);
+  const png = new Uint8Array(await request.arrayBuffer());
+  if (png.length < 8 || png.length > 65536 || png[0] !== 0x89 || png[1] !== 0x50) return text("not a small PNG", 400);
+  const logos = (await env.DASH_KV.get(K_LOGOS, "json").catch(() => null)) || {};
+  const cfg = await env.DASH_KV.get(K_LAUNCH, "json").catch(() => null);
+  const live = new Set(cfg ? cfg.buttons.map((b) => b.id) : []);
+  for (const k of Object.keys(logos)) if (!live.has(k)) delete logos[k];  // drop removed buttons
+  logos[id] = { h, kind: ["web", "file"].includes(url.searchParams.get("kind")) ? url.searchParams.get("kind") : "app", png: b64(png) };
+  await env.DASH_KV.put(K_LOGOS, JSON.stringify(logos));
+  return text("ok");
+}
+const LAUNCH_SEEN = { at: 0 };  // this isolate's last register (finer than the KV copy)
+async function launchConfig(env, withLogos = false) {
+  const [c, logos] = await Promise.all([
+    env.DASH_KV.get(K_LAUNCH, "json").catch(() => null),
+    withLogos ? env.DASH_KV.get(K_LOGOS, "json").catch(() => null) : null,
+  ]);
+  if (!c) return null;
+  const at = Math.max(c.at, LAUNCH_SEEN.at), age = Math.round((Date.now() - at) / 1000);
+  const buttons = c.buttons.map((b) => {
+    const l = logos && b.logo && logos[b.id];
+    return l && l.h === b.logo ? { ...b, logoHref: `data:image/png;base64,${l.png}`, logoKind: l.kind } : b;
+  });
+  return { ...c, buttons, age, online: age < 900 };
+}
+function launchLayout(c) {
+  if (!c || !c.buttons.length) return "";
+  return `! launch ${c.ip} ${c.port}\n! launchicon ${LAUNCH.icon} 6\n` + launchTiles(c.buttons.length).map((t, i) => `${t.x} ${t.y} ${t.w} ${t.h} launch:${c.buttons[i].id} launch\n`).join("");
+}
+
+// Open-Meteo updates every 15 minutes; keep a copy per isolate for 5.
+const WX = new Map();
+async function cachedWeather(cfg) {
+  const key = `${cfg.lat},${cfg.lon},${cfg.tz}`, hit = WX.get(key);
+  if (hit && Date.now() - hit.at < 300000) return hit.wx;
+  const wx = await getWeather(cfg);
+  WX.set(key, { at: Date.now(), wx });
+  return wx;
+}
+
+// What's playing is private: like the Claude data, only with the key (when one is set).
+async function musicData(env, authed) {
+  try {
+    const m = authed ? await nowPlaying(env) : { linked: false };
+    if (m.artUrl) {
+      const r = await fetch(m.artUrl, { cf: { cacheTtl: 86400, cacheEverything: true } });
+      if (r.ok) m.artHref = `data:${r.headers.get("content-type") || "image/jpeg"};base64,${b64(new Uint8Array(await r.arrayBuffer()))}`;
+    }
+    return m;
+  } catch {
+    return { linked: true, error: "fetch" };
+  }
+}
+
 async function claudeUsage(env, cfg) {
   if (!env.RELAY_TOKEN) return null;
   try {
@@ -97,12 +189,20 @@ async function claudeUsage(env, cfg) {
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     if (url.pathname === "/health") return new Response("ok");
-    if (url.pathname === "/layout.txt") return new Response(tapTargets(Number(url.searchParams.get("v")) || 1), { headers: { "content-type": "text/plain", "cache-control": "no-store" } });
+    if (url.pathname === "/layout.txt") {
+      const v = Number(url.searchParams.get("v")) || 1;
+      let body = tapTargets(v);
+      if (v >= 5 && keyOk(url, env)) body += launchLayout(await launchConfig(env));
+      return new Response(body, { headers: { "content-type": "text/plain", "cache-control": "no-store" } });
+    }
+    if (url.pathname === "/launch/register") return launchRegister(request, url, env);
+    if (url.pathname === "/launch/logo") return launchLogo(request, url, env);
 
-    if (url.pathname.startsWith("/spotify/")) return spotifyRoute(url, env, keyOk(url, env));
+    if (url.pathname.startsWith("/spotify/")) return spotifyRoute(url, env, keyOk(url, env), ctx);
+    if (url.pathname.startsWith("/music/")) return musicRoute(url, env, ctx);
     const cfg = resolveConfig(url.search);
     const font = fontParam(url);
     // Device radar animation (see client radar_fetch): geometry, basemap, frame list.
@@ -138,9 +238,20 @@ export default {
     const hit = RENDERED.get(cacheKey);
     if (hit && Date.now() - hit.at < (page === "music" ? 3000 : RENDER_TTL_MS)) return pngResponse(hit.png);
 
+    // The slow parts (weather, Claude usage, Spotify) run side by side.
+    const authed = keyOk(url, env);
+    const listMode = url.searchParams.get("list") === "playlists" ? "playlists" : "tracks";
+    const T = {}, t0 = Date.now(), timed = (k, p) => Promise.resolve(p).then((v) => ((T[k] = Date.now() - t0), v));
+    const [wx, claude, music, launch, playlistsOk] = await Promise.all([
+      timed("wx", cachedWeather(cfg).catch(() => null)),
+      timed("claude", authed ? claudeUsage(env, cfg) : null),
+      timed("music", page === "music" ? musicData(env, authed) : null),
+      page === "launch" && authed ? launchConfig(env, true) : null,
+      page === "music" && listMode === "playlists" && authed ? playlistRows(env, ctx).then((r) => !!r, () => false) : false,
+    ]);
     let data;
     try {
-      data = buildData(new Date(), await getWeather(cfg), cfg);
+      data = wx ? buildData(new Date(), wx, cfg) : SAMPLE(new Date(), cfg);
     } catch {
       data = SAMPLE(new Date(), cfg);
     }
@@ -160,27 +271,83 @@ export default {
       }
     }
 
-    data.claude = keyOk(url, env) ? await claudeUsage(env, cfg) : null;
+    data.claude = claude;
+    data.launch = launch;
+    data.bright = url.searchParams.get("bright");
     if (page === "music") {
-      // What's playing is private: like the Claude data, only with the key (when one is set).
-      try {
-        data.music = keyOk(url, env) ? await nowPlaying(env) : { linked: false };
-        if (data.music.artUrl) {
-          const r = await fetch(data.music.artUrl, { cf: { cacheTtl: 86400, cacheEverything: true } });
-          if (r.ok) data.music.artHref = `data:${r.headers.get("content-type") || "image/jpeg"};base64,${b64(new Uint8Array(await r.arrayBuffer()))}`;
-        }
-      } catch {
-        data.music = { linked: true, error: "fetch" };
-      }
+      data.listMode = listMode, data.playlistsOk = playlistsOk, data.clientProgress = url.searchParams.get("np") === "1";
+      data.music = music;
     }
 
     data.fontId = font;
+    const t1 = Date.now();
     const png = await renderPng(renderSVG(data, { page, font }), page === "settings" ? FONTS.map((f) => f.id) : [font]);
+    T.render = Date.now() - t1;
     if (RENDERED.size > 50) RENDERED.clear();
     RENDERED.set(cacheKey, { at: Date.now(), png });
-    return pngResponse(png);
+    const res = pngResponse(png);
+    res.headers.set("server-timing", Object.entries(T).map(([k, v]) => `${k};dur=${v}`).join(", "));
+    return res;
   },
 };
+
+// The Music page's list, drawn and scrolled by the device (client list_*). mode=playlists
+// lists the user's playlists instead of the playing playlist's tracks.
+//   /music/list.txt   "box X Y W H ROWH PERTILE", "head X Y W H" (tap: switch mode),
+//                     "colors CARD HL BAR" (hex), then "list KEY N CUR", "tile PATH" (the device
+//                     adds &t=K) and "pick PATH" (adds &i=ROW), or "list none REASON"
+//                     plus the player for the progress bar and clock: "np ID PLAYING PROG_MS DUR_MS",
+//                     "bar X Y W H FILL PAUSED", "clock X BASELINE", "digits PATH H BASE W0..W10"
+//   /music/tile.png   rows K*PERTILE..; pl+s (tracks) or mode=playlists&v (playlists) only key caches
+//   /music/digits.png the clock's digits 0-9 and ":" (RGBA), one row
+const hex = (c) => c.replace("#", "");
+async function musicRoute(url, env, ctx) {
+  const text = (body, status = 200) => new Response(body, { status, headers: { "content-type": "text/plain", "cache-control": "no-store" } });
+  if (!keyOk(url, env)) return text("unauthorized\n", 401);
+  const V = LIST.view, Hd = LIST.head, pls = url.searchParams.get("mode") === "playlists";
+  if (url.pathname === "/music/list.txt") {
+    let head = `box ${V.x} ${V.y} ${V.w} ${V.h} ${LIST.rowH} ${LIST.perTile}\nhead ${Hd.x} ${Hd.y} ${Hd.w} ${Hd.h}\n` +
+      `colors ${hex(LIST_COLORS.card)} ${hex(LIST_COLORS.hl)} ${hex(LIST_COLORS.bar)}\n`;
+    const st = await playerState(env).catch(() => null), font = fontParam(url), dc = digitCells(font);
+    head += `${npLine(st)}\nbar ${NP.bar.x} ${NP.bar.y} ${NP.bar.w} ${NP.bar.h} ${hex(NP_COLORS.fill)} ${hex(NP_COLORS.paused)}\n` +
+      `clock ${NP.clock.x} ${NP.clock.y}\ndigits /music/digits.png?font=${font} ${dc.h} ${dc.base} ${dc.w.join(" ")}\n`;
+    let l = null;
+    try { l = pls ? await playlistsList(env, ctx, st) : await playingList(env, st); } catch { /* reported as none */ }
+    if (pls) {
+      if (!l || !l.rows.length) return text(`${head}list none ${l ? "empty" : "scope"}\n`);
+      return text(`${head}list pls-${l.version} ${l.rows.length} ${l.cur}\ntile /music/tile.png?mode=playlists&v=${l.version}\npick /spotify/act?do=startpl&v=${l.version}\n`);
+    }
+    if (!l || l.none || !l.tracks.length) return text(`${head}list none ${l ? l.none || "empty" : "error"}\n`);
+    return text(`${head}list ${l.id} ${l.tracks.length} ${l.cur}\ntile /music/tile.png?pl=${l.id}&s=${encodeURIComponent(l.snap)}\npick /spotify/act?do=pick&pl=${l.id}\n`);
+  }
+  if (url.pathname === "/music/digits.png") {
+    const font = fontParam(url), key = `digits|${font}`, hit = RENDERED.get(key);
+    const png = hit ? hit.png : await renderPng(digitsSVG(font), [font]);
+    if (!hit) RENDERED.set(key, { at: Date.now(), png });
+    return pngResponse(png);
+  }
+  if (url.pathname === "/music/tile.png") {
+    const id = url.searchParams.get("pl") || "", t = Number(url.searchParams.get("t"));
+    if (!Number.isInteger(t) || t < 0 || t > 200) return text("bad tile\n", 400);
+    const font = fontParam(url), key = `tile|${pls ? "pls|" + url.searchParams.get("v") : id + "|" + url.searchParams.get("s")}|${t}|${font}`;
+    const hit = RENDERED.get(key);
+    if (hit) return pngResponse(hit.png);
+    let rows = null;
+    if (pls) {
+      const p = await playlistRows(env, ctx).catch(() => null);
+      rows = p && playlistTileRows(p.rows);
+    } else {
+      const tracks = await listTracks(env, id).catch(() => null);
+      rows = tracks && trackRows(tracks);
+    }
+    if (!rows) return text("no list\n", 404);
+    const png = await renderPng(listTileSVG(rows, t * LIST.perTile, font), [font]);
+    if (RENDERED.size > 50) RENDERED.clear();
+    RENDERED.set(key, { at: Date.now(), png });
+    return pngResponse(png);
+  }
+  return text("not found\n", 404);
+}
 
 function pngResponse(png, maxAge = 0) {
   return new Response(png, {
