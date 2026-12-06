@@ -4,7 +4,7 @@ compatibility_date = "2024-09-23"
 
 [[rules]]
 type = "Data"
-globs = ["**/*.ttf"]
+globs = ["**/*.ttf", "**/*.png"]
 fallthrough = true
 
 # Calls the claude-relay Worker directly (workers.dev -> workers.dev fetches are blocked).

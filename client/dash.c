@@ -8,8 +8,7 @@
 //   DASH_ROTATE   0/90/180/270 to override the automatic framebuffer rotation
 //   DASH_TOUCH    "swap", "invx", "invy" (comma list) to fix touch orientation
 //   DASH_SD       SD mount point for firmware updates (default /mnt/extsd)
-//   DASH_RADAR_MS minimum ms per radar frame (default 300); the newest frame holds 2 s
-//   DASH_RADAR_DARK 0 to keep the NWS light base map (default 1: dark)
+//   DASH_RADAR_MS ms per radar frame (default 300); the newest frame holds 2 s
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
@@ -18,6 +17,7 @@
 #include <linux/input.h>
 #include <netdb.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -26,6 +26,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -33,7 +34,6 @@
 #include <unistd.h>
 
 #define STBI_ONLY_PNG
-#define STBI_ONLY_GIF
 #define STBI_NO_STDIO
 #define STB_IMAGE_IMPLEMENTATION
 #include "vendor/stb_image.h"
@@ -146,11 +146,19 @@ static inline void plot(int x, int y, uint32_t p) {
   }
 }
 
-static void blit_rgba(const uint8_t *img, int w, int h) {
+__attribute__((unused)) static void blit_rgba(const uint8_t *img, int w, int h) {
   int ox = (LW - w) / 2, oy = (LH - h) / 2;
   for (int y = 0; y < h; y++) {
     const uint8_t *s = img + (size_t)y * w * 4;
     for (int x = 0; x < w; x++, s += 4) plot(ox + x, oy + y, pack(s[0], s[1], s[2]));
+  }
+}
+
+static void blit_rgb(const uint8_t *img, int w, int h) {
+  int ox = (LW - w) / 2, oy = (LH - h) / 2;
+  for (int y = 0; y < h; y++) {
+    const uint8_t *s = img + (size_t)y * w * 3;
+    for (int x = 0; x < w; x++, s += 3) plot(ox + x, oy + y, pack(s[0], s[1], s[2]));
   }
 }
 
@@ -316,8 +324,10 @@ static uint8_t *http_get(const char *path, size_t *outlen) {
 
 // ---------------------------------------------------------------- tap layout
 #define MAXT 32
-static struct { int x, y, w, h; char page[24]; } taps[MAXT];
+typedef struct { int x, y, w, h; char page[24]; } tap_t;
+static tap_t taps[MAXT];
 static int ntaps;
+static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;  // guards taps and the fetch state below
 
 static void load_layout(void) {
   size_t n;
@@ -325,12 +335,18 @@ static void load_layout(void) {
   if (!b) return;
   b = realloc(b, n + 1);
   b[n] = 0;
+  tap_t t[MAXT];
   int k = 0;
-  for (char *line = strtok(b, "\n"); line && k < MAXT; line = strtok(NULL, "\n"))
-    if (sscanf(line, "%d %d %d %d %23s", &taps[k].x, &taps[k].y, &taps[k].w, &taps[k].h, taps[k].page) == 5) k++;
-  if (k) ntaps = k;
-  logf_("layout: %d tap regions", ntaps);
+  char *save = NULL;
+  for (char *line = strtok_r(b, "\n", &save); line && k < MAXT; line = strtok_r(NULL, "\n", &save))
+    if (sscanf(line, "%d %d %d %d %23s", &t[k].x, &t[k].y, &t[k].w, &t[k].h, t[k].page) == 5) k++;
   free(b);
+  if (!k) return;
+  pthread_mutex_lock(&mu);
+  memcpy(taps, t, sizeof t[0] * k);
+  ntaps = k;
+  pthread_mutex_unlock(&mu);
+  logf_("layout: %d tap regions", k);
 }
 
 static const char *tap_page(int x, int y) {
@@ -509,131 +525,256 @@ static void sd_check(const char *mnt) {
   closedir(d);
 }
 
-// ---------------------------------------------------------------- radar animation
-// On the radar page the Worker's PNG shows the newest frame; this plays the NWS loop
-// GIF (/radar.gif, passed through by the Worker) into the same box. /radar.txt gives
-// "dx dy dw dh sx sy sw sh tx ty tw th tdx tdy": crop sx,sy,sw,sh of the GIF is scaled
-// into dx,dy,dw,dh, and its timestamp box tx,ty,tw,th is copied 1:1 to tdx,tdy.
+// ---------------------------------------------------------------- background fetching
+// A fetch thread keeps a decoded copy of every page (one per page in the layout) and the
+// radar frames, so a tap shows the stored page at once and the screen never waits on the
+// network; fresh copies replace it as they arrive. Everything below is guarded by mu.
+typedef struct {
+  char name[24];
+  uint8_t *rgb;  // decoded page, RGB
+  int w, h;
+  double at, retry;  // last good fetch; no new attempt before retry
+  unsigned gen;
+} page_t;
+static page_t pages[MAXT];
+static int npages, kick, refresh_s = 30;
+static char want[24] = "weather";  // the page on screen
+
+static page_t *page_slot(const char *name) {  // call with mu held
+  for (int i = 0; i < npages; i++)
+    if (!strcmp(pages[i].name, name)) return &pages[i];
+  if (npages == MAXT) return &pages[0];
+  page_t *p = &pages[npages++];
+  memset(p, 0, sizeof *p);
+  snprintf(p->name, sizeof p->name, "%s", name);
+  return p;
+}
+
+static int fetch_page(const char *name) {
+  char path[64];
+  // radar=0: the client draws the radar map and frames itself (see radar_fetch).
+  snprintf(path, sizeof path, strcmp(name, "radar") ? "/?page=%s" : "/?page=%s&radar=0", name);
+  size_t n;
+  uint8_t *png = http_get(path, &n);
+  if (!png) return -1;
+  int w, h, c;
+  uint8_t *rgb = stbi_load_from_memory(png, (int)n, &w, &h, &c, 3);
+  free(png);
+  if (!rgb) return logf_("%s: png decode failed (%zu bytes)", name, n), -1;
+  pthread_mutex_lock(&mu);
+  page_t *p = page_slot(name);
+  free(p->rgb);
+  p->rgb = rgb, p->w = w, p->h = h, p->at = now_s(), p->retry = 0, p->gen++;
+  pthread_mutex_unlock(&mu);
+  return 0;
+}
+
+// ---------------------------------------------------------------- radar
+// /radar.txt: "dx dy dw dh", "base PATH", "labels PATH", "frame PATH" x n (oldest first).
+// Each frame is NOAA's transparent reflectivity PNG for the box, composited over the
+// basemap here; labels.png holds one time label per frame, stacked.
+#define RMAX 16
+typedef struct { char path[112]; uint8_t *rgb; } rframe_t;
 static struct {
-  int g[14], n, cur, w, h;
-  uint8_t *frames;  // n full GIF frames, RGBA
-  int *delay;
-  double next, loaded_at;
-  int *x0, *wx, *y0, *wy;  // bilinear tables for the scaled crop
+  int g[4], n, lw, lh;
+  rframe_t fr[RMAX];
+  uint8_t *labels;  // RGBA, lw x lh*n
+  double at, retry;
+  unsigned gen;
 } rad;
 
-static void radar_free(void) {
-  free(rad.frames), free(rad.delay), free(rad.x0), free(rad.wx), free(rad.y0), free(rad.wy);
-  rad.frames = NULL, rad.delay = NULL, rad.x0 = rad.wx = rad.y0 = rad.wy = NULL;
-  rad.n = 0;
-}
-
-static void radar_tables(int *i0, int *w8, int dst, int src_off, int src_len, int src_max) {
-  for (int d = 0; d < dst; d++) {
-    double f = src_off + (d + 0.5) * src_len / dst - 0.5;
-    if (f < 0) f = 0;
-    int i = (int)f;
-    if (i >= src_max - 1) i = src_max - 2, f = i + 1;
-    i0[d] = i, w8[d] = (int)((f - i) * 256 + 0.5);
-  }
-}
-
-// Dark base map: the NWS map is white land, light-blue water, gray county lines, black
-// labels/borders and red highways; none of those are reflectivity colors. Grays are
-// remapped light<->dark onto the dashboard's palette, water to navy, highways a touch
-// brighter; everything else (the echoes) is left alone.
-static void radar_darken(uint8_t *px, size_t n) {
-  static const int land[3] = {24, 32, 48}, ink[3] = {168, 182, 206}, water[3] = {14, 30, 56};
-  for (size_t i = 0; i < n; i++, px += 4) {
-    int r = px[0], g = px[1], b = px[2];
-    int mx = r > g ? (r > b ? r : b) : (g > b ? g : b), mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
-    if (mx - mn <= 14) {  // gray: land, county lines, labels, borders
-      int t = ((mx + mn) / 2 - 11) * 256 / 243;
-      if (t < 0) t = 0;
-      if (t > 256) t = 256;
-      for (int k = 0; k < 3; k++) px[k] = (uint8_t)((ink[k] * (256 - t) + land[k] * t) >> 8);
-    } else if (r >= 180 && r <= 210 && g >= 222 && b >= 228) {  // water
-      for (int k = 0; k < 3; k++) px[k] = (uint8_t)water[k];
-    } else if (r >= 140 && g <= 60 && b <= 60) {  // highways
-      px[0] = 214, px[1] = 72, px[2] = 72;
-    }
-  }
-}
-
-static void radar_load(void) {
-  rad.loaded_at = now_s();
+static uint8_t *get_png(const char *path, int want_c, int *w, int *h) {
   size_t n;
-  char *t = (char *)http_get("/radar.txt", &n);
-  if (!t) return;
-  t = realloc(t, n + 1);
-  t[n] = 0;
-  int g[14], k = sscanf(t, "%d %d %d %d %d %d %d %d %d %d %d %d %d %d", &g[0], &g[1], &g[2], &g[3], &g[4], &g[5],
-                        &g[6], &g[7], &g[8], &g[9], &g[10], &g[11], &g[12], &g[13]);
-  free(t);
-  if (k != 14 || g[2] <= 0 || g[3] <= 0 || g[6] <= 1 || g[7] <= 1) return logf_("radar.txt: bad geometry");
-  uint8_t *gif = http_get("/radar.gif", &n);
-  if (!gif) return;
-  int *delay = NULL, w, h, z, c;
-  uint8_t *fr = stbi_load_gif_from_memory(gif, (int)n, &delay, &w, &h, &z, &c, 4);
-  free(gif);
-  if (!fr || z < 1 || g[4] < 0 || g[5] < 0 || g[4] + g[6] > w || g[5] + g[7] > h ||
-      g[8] < 0 || g[9] < 0 || g[8] + g[10] > w || g[9] + g[11] > h) {
-    logf_("radar.gif: decode failed or geometry outside %dx%d", w, h);
-    stbi_image_free(fr), free(delay);
-    return;
-  }
-  if (!getenv("DASH_RADAR_DARK") || atoi(getenv("DASH_RADAR_DARK")))
-    for (int i = 0; i < z; i++)  // only the map crop; the timestamp box keeps its colors
-      radar_darken(fr + ((size_t)i * w * h + (size_t)g[5] * w) * 4, (size_t)g[7] * w);
-  radar_free();
-  memcpy(rad.g, g, sizeof g);
-  rad.frames = fr, rad.delay = delay, rad.n = z, rad.w = w, rad.h = h;
-  rad.x0 = malloc(g[2] * sizeof(int)), rad.wx = malloc(g[2] * sizeof(int));
-  rad.y0 = malloc(g[3] * sizeof(int)), rad.wy = malloc(g[3] * sizeof(int));
-  radar_tables(rad.x0, rad.wx, g[2], g[4], g[6], w);
-  radar_tables(rad.y0, rad.wy, g[3], g[5], g[7], h);
-  rad.cur = 0, rad.next = 0;
-  logf_("radar: %d frames %dx%d", z, w, h);
+  uint8_t *png = http_get(path, &n);
+  if (!png) return NULL;
+  int c;
+  uint8_t *img = stbi_load_from_memory(png, (int)n, w, h, &c, want_c);
+  free(png);
+  if (!img) logf_("%s: png decode failed", path);
+  return img;
 }
 
+static void radar_fetch(void) {
+  static uint8_t *base;  // fetch thread only
+  static char base_path[112];
+  static int bw, bh;
+  double t0 = now_s();
+  pthread_mutex_lock(&mu);
+  rad.retry = t0 + 30;  // until this succeeds
+  pthread_mutex_unlock(&mu);
+  size_t n;
+  char *txt = (char *)http_get("/radar.txt", &n);
+  if (!txt) return;
+  txt = realloc(txt, n + 1);
+  txt[n] = 0;
+  int g[4], nf = 0;
+  char bpath[112] = "", lpath[400] = "", fpath[RMAX][112];
+  char *save = NULL, *line = strtok_r(txt, "\n", &save);
+  if (!line || sscanf(line, "%d %d %d %d", &g[0], &g[1], &g[2], &g[3]) != 4 || g[2] <= 0 || g[3] <= 0) {
+    free(txt);
+    return (void)logf_("radar.txt: bad geometry");
+  }
+  while ((line = strtok_r(NULL, "\n", &save))) {
+    if (!strncmp(line, "base ", 5)) snprintf(bpath, sizeof bpath, "%s", line + 5);
+    else if (!strncmp(line, "labels ", 7)) snprintf(lpath, sizeof lpath, "%s", line + 7);
+    else if (!strncmp(line, "frame ", 6) && nf < RMAX) snprintf(fpath[nf++], sizeof fpath[0], "%s", line + 6);
+  }
+  free(txt);
+  if (!nf || !*bpath) return (void)logf_("radar.txt: no frames");
+  if (!base || strcmp(bpath, base_path)) {
+    free(base);
+    base = get_png(bpath, 3, &bw, &bh);
+    snprintf(base_path, sizeof base_path, "%s", base ? bpath : "");
+    if (!base) return;
+  }
+  if (bw != g[2] || bh != g[3]) return (void)logf_("radar: basemap %dx%d, box %dx%d", bw, bh, g[2], g[3]);
+  int lw = 0, lh = 0;
+  uint8_t *labels = *lpath ? get_png(lpath, 4, &lw, &lh) : NULL;
+  if (labels && lh % nf) free(labels), labels = NULL;
+
+  rframe_t nfr[RMAX];
+  memset(nfr, 0, sizeof nfr);
+  int fetched = 0;
+  for (int i = 0; i < nf; i++) {
+    snprintf(nfr[i].path, sizeof nfr[i].path, "%s", fpath[i]);
+    int have = 0;
+    pthread_mutex_lock(&mu);
+    for (int j = 0; j < rad.n; j++) have |= !strcmp(rad.fr[j].path, fpath[i]);
+    pthread_mutex_unlock(&mu);
+    if (have) continue;  // taken over below
+    int w, h;
+    uint8_t *f = get_png(fpath[i], 4, &w, &h);
+    if (!f || w != g[2] || h != g[3]) {
+      free(f);
+      for (int k = 0; k < i; k++) free(nfr[k].rgb);
+      free(labels);
+      return (void)logf_("radar: frame %s failed", fpath[i]);
+    }
+    uint8_t *o = malloc((size_t)w * h * 3);
+    for (size_t p = 0; p < (size_t)w * h; p++) {
+      const uint8_t *s = f + p * 4, *b = base + p * 3;
+      for (int k = 0; k < 3; k++) o[p * 3 + k] = (uint8_t)((b[k] * (255 - s[3]) + s[k] * s[3] + 127) / 255);
+    }
+    free(f);
+    nfr[i].rgb = o;
+    fetched++;
+  }
+  pthread_mutex_lock(&mu);
+  for (int i = 0; i < nf; i++)
+    for (int j = 0; !nfr[i].rgb && j < rad.n; j++)
+      if (rad.fr[j].rgb && !strcmp(rad.fr[j].path, nfr[i].path)) nfr[i].rgb = rad.fr[j].rgb, rad.fr[j].rgb = NULL;
+  for (int j = 0; j < rad.n; j++) free(rad.fr[j].rgb);
+  free(rad.labels);
+  memcpy(rad.g, g, sizeof g);
+  memcpy(rad.fr, nfr, sizeof nfr);
+  rad.n = nf, rad.labels = labels, rad.lw = lw, rad.lh = labels ? lh / nf : 0;
+  rad.at = now_s(), rad.retry = 0, rad.gen++;
+  pthread_mutex_unlock(&mu);
+  logf_("radar: %d frames (%d new) in %.1fs", nf, fetched, now_s() - t0);
+}
+
+// Paint radar frame i (call with mu held): the frame, its time label and a progress bar.
 static void radar_paint(int i) {
+  if (i < 0 || i >= rad.n || !rad.fr[i].rgb) return;
   const int *g = rad.g;
-  const uint8_t *f = rad.frames + (size_t)i * rad.w * rad.h * 4;
-  size_t stride = (size_t)rad.w * 4;
-  for (int y = 0; y < g[3]; y++) {
-    const uint8_t *r0 = f + rad.y0[y] * stride, *r1 = r0 + stride;
-    int wy = rad.wy[y];
-    for (int x = 0; x < g[2]; x++) {
-      const uint8_t *a = r0 + rad.x0[x] * 4, *b = r1 + rad.x0[x] * 4;
-      int wx = rad.wx[x], p[3];
-      for (int k = 0; k < 3; k++) {
-        int top = a[k] * (256 - wx) + a[k + 4] * wx, bot = b[k] * (256 - wx) + b[k + 4] * wx;
-        p[k] = (top * (256 - wy) + bot * wy) >> 16;
+  const uint8_t *f = rad.fr[i].rgb;
+  for (int y = 0; y < g[3]; y++)
+    for (int x = 0; x < g[2]; x++, f += 3) plot(g[0] + x, g[1] + y, pack(f[0], f[1], f[2]));
+  int lx = g[0] + g[2] - rad.lw - 14, ly = g[1] + g[3] - rad.lh - 30;
+  if (rad.labels) {
+    const uint8_t *L = rad.labels + (size_t)i * rad.lw * rad.lh * 4;
+    for (int y = 0; y < rad.lh; y++)
+      for (int x = 0; x < rad.lw; x++, L += 4) {
+        if (!L[3]) continue;
+        const uint8_t *b = rad.fr[i].rgb + ((size_t)(ly - g[1] + y) * g[2] + (lx - g[0] + x)) * 3;
+        uint8_t c[3];
+        for (int k = 0; k < 3; k++) c[k] = (uint8_t)((b[k] * (255 - L[3]) + L[k] * L[3] + 127) / 255);
+        plot(lx + x, ly + y, pack(c[0], c[1], c[2]));
       }
-      plot(g[0] + x, g[1] + y, pack(p[0], p[1], p[2]));
+  }
+  int bw = rad.lw ? rad.lw - 4 : 196, bx = g[0] + g[2] - bw - 16, seg = (bw - 4 * (rad.n - 1)) / rad.n;
+  for (int k = 0; k < rad.n; k++) {
+    int on = k == i, past = k < i;
+    fill(bx + k * (seg + 4), g[1] + g[3] - 20, seg, 6, on ? 74 : past ? 44 : 34, on ? 168 : past ? 84 : 44, on ? 255 : past ? 140 : 64);
+  }
+}
+
+// ---------------------------------------------------------------- fetch thread
+static pthread_cond_t wake = PTHREAD_COND_INITIALIZER;
+static int bad;  // the page on screen could not be fetched
+
+static void *fetcher(void *arg) {
+  (void)arg;
+  setpriority(PRIO_PROCESS, 0, 5);  // per-thread on Linux: drawing and taps come first
+  double layout_at = now_s() + 600, prefetch_at = 0;
+  for (;;) {
+    char cur[24], other[24] = "";
+    int job = 0;  // 1 page on screen, 2 radar, 3 prefetch another page, 4 layout
+    pthread_mutex_lock(&mu);
+    while (!job) {
+      double t = now_s();
+      snprintf(cur, sizeof cur, "%s", want);
+      page_t *p = page_slot(cur);
+      int on_radar = !strcmp(cur, "radar");
+      if (kick || (t >= p->retry && (!p->rgb || t - p->at >= refresh_s))) job = 1;
+      else if (t >= rad.retry && (!rad.n || t - rad.at >= (on_radar ? 120 : 300))) job = 2;
+      else if (t >= layout_at) job = 4;
+      else if (t >= prefetch_at) {
+        for (int i = 0; i < ntaps && !*other; i++) {
+          page_t *q = page_slot(taps[i].page);
+          if (strcmp(q->name, cur) && t >= q->retry && (!q->rgb || t - q->at >= 60)) snprintf(other, sizeof other, "%s", q->name);
+        }
+        if (*other) job = 3;
+      }
+      if (!job) {
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_sec += 1;
+        pthread_cond_timedwait(&wake, &mu, &ts);
+      }
+    }
+    kick = 0;
+    pthread_mutex_unlock(&mu);
+
+    if (job == 1) {
+      // The Worker sometimes runs out of CPU time (Cloudflare 1102 -> HTTP 503); retry a
+      // few times, unless the page changes meanwhile.
+      int ok = 0;
+      for (int attempt = 0; attempt < 4 && !ok; attempt++) {
+        if (attempt) usleep(1500 * 1000);
+        pthread_mutex_lock(&mu);
+        int moved = strcmp(cur, want) != 0;
+        pthread_mutex_unlock(&mu);
+        if (moved) break;
+        ok = fetch_page(cur) == 0;
+      }
+      pthread_mutex_lock(&mu);
+      if (!strcmp(cur, want)) bad = !ok;
+      if (!ok) page_slot(cur)->retry = now_s() + 10;
+      pthread_mutex_unlock(&mu);
+    } else if (job == 2) {
+      radar_fetch();
+    } else if (job == 3) {
+      prefetch_at = now_s() + 8;
+      if (fetch_page(other)) {
+        pthread_mutex_lock(&mu);
+        page_slot(other)->retry = now_s() + 30;
+        pthread_mutex_unlock(&mu);
+      }
+    } else {
+      layout_at = now_s() + (ntaps ? 600 : 30);
+      load_layout();
     }
   }
-  for (int y = 0; y < g[11]; y++) {
-    const uint8_t *s = f + (g[9] + y) * stride + g[8] * 4;
-    for (int x = 0; x < g[10]; x++, s += 4) plot(g[12] + x, g[13] + y, pack(s[0], s[1], s[2]));
-  }
+  return NULL;
 }
 
-// Draw the next frame when it is due; returns ms until the one after (or -1 if idle).
-static int radar_tick(void) {
-  if (!rad.n) return -1;
-  double t = now_s();
-  if (t >= rad.next) {
-    radar_paint(rad.cur);
-    present();
-    int min_ms = getenv("DASH_RADAR_MS") ? atoi(getenv("DASH_RADAR_MS")) : 300;
-    int ms = rad.delay ? rad.delay[rad.cur] : 0;
-    if (ms < min_ms) ms = min_ms;
-    if (rad.cur == rad.n - 1 && ms < 2000) ms = 2000;
-    rad.next = t + ms / 1000.0;
-    rad.cur = (rad.cur + 1) % rad.n;
-  }
-  return (int)((rad.next - now_s()) * 1000);
+static const char *tap_page_locked(int x, int y, char *out, size_t n) {
+  pthread_mutex_lock(&mu);
+  const char *p = tap_page(x, y);
+  if (p) snprintf(out, n, "%s", p);
+  pthread_mutex_unlock(&mu);
+  return p ? out : NULL;
 }
 
 // ---------------------------------------------------------------- main
@@ -647,66 +788,63 @@ int main(int argc, char **argv) {
   }
   const char *url = getenv("DASH_URL");
   if (!url || parse_url(url)) return logf_("DASH_URL must be http://host[:port]"), 2;
-  int refresh = getenv("DASH_REFRESH") ? atoi(getenv("DASH_REFRESH")) : 30;
-  if (refresh < 5) refresh = 5;
+  refresh_s = getenv("DASH_REFRESH") ? atoi(getenv("DASH_REFRESH")) : 30;
+  if (refresh_s < 5) refresh_s = 5;
+  int frame_ms = getenv("DASH_RADAR_MS") ? atoi(getenv("DASH_RADAR_MS")) : 300;
+  if (frame_ms < 50) frame_ms = 50;
   const char *sd = getenv("DASH_SD") ? getenv("DASH_SD") : "/mnt/extsd";
   if (fb_open()) return 1;
   touch_open();
+  fill(0, 0, LW, LH, 11, 17, 32);
+  present();
+  load_layout();
+  pthread_t th;
+  if (pthread_create(&th, NULL, fetcher, NULL)) return logf_("pthread_create failed"), 1;
 
   char page[24] = "weather";
-  int bad = 0, shown = 0;
-  double next = 0, layout_at = 0;
+  unsigned shown_gen = 0, shown_rgen = 0;
+  int shown_bad = -1, rcur = 0, need = 1;
+  double rnext = 0;
   for (;;) {
     double t = now_s();
-    if (t >= layout_at) load_layout(), layout_at = t + (ntaps ? 600 : 30);
-    if (t >= next) {
-      char path[64];
-      snprintf(path, sizeof path, "/?page=%s", page);
-      // The Worker sometimes runs out of CPU time (Cloudflare 1102 -> HTTP 503) and a
-      // download can come back short; retry a few times before keeping the old frame.
-      size_t n = 0;
-      uint8_t *png = NULL, *img = NULL;
-      int w, h, c;
-      for (int attempt = 0; attempt < 4 && !img; attempt++) {
-        if (attempt) free(png), usleep(1500 * 1000);
-        png = http_get(path, &n);
-        img = png ? stbi_load_from_memory(png, (int)n, &w, &h, &c, 4) : NULL;
-        if (png && !img) logf_("png decode failed (%zu bytes)", n);
+    pthread_mutex_lock(&mu);
+    page_t *p = page_slot(page);
+    int on_radar = !strcmp(page, "radar");
+    if (p->rgb && (need || p->gen != shown_gen || bad != shown_bad || (on_radar && rad.gen != shown_rgen))) {
+      blit_rgb(p->rgb, p->w > LW ? LW : p->w, p->h > LH ? LH : p->h);
+      if (on_radar && rad.n) {
+        if (rad.gen != shown_rgen) rcur = rad.n - 1, rnext = t + 2.0;  // start on the newest
+        radar_paint(rcur);
       }
-      int on_radar = !strcmp(page, "radar");
-      if (on_radar && (!rad.n || now_s() - rad.loaded_at > 180)) radar_load();
-      if (img) {
-        blit_rgba(img, w > LW ? LW : w, h > LH ? LH : h);
-        if (on_radar && rad.n) radar_paint((rad.cur + rad.n - 1) % rad.n);  // no jump back to the PNG's frame
-        stbi_image_free(img);
-        bad = 0, shown = 1;
-      } else {
-        if (!shown) fill(0, 0, LW, LH, 11, 17, 32);
-        bad = 1;
-      }
-      free(png);
       status_dot(bad);
       present();
-      next = now_s() + (bad ? 10 : refresh);
+      shown_gen = p->gen, shown_bad = bad, shown_rgen = rad.gen, need = 0;
+    } else if (on_radar && rad.n && p->rgb && t >= rnext) {
+      rcur = (rcur + 1) % rad.n;
+      radar_paint(rcur);
+      present();
+      rnext = t + (rcur == rad.n - 1 ? (frame_ms > 2000 ? frame_ms : 2000) : frame_ms) / 1000.0;
     }
+    pthread_mutex_unlock(&mu);
+
     sd_check(sd);
-    int wait_ms = (int)((next - now_s()) * 1000);
-    if (wait_ms < 0) wait_ms = 0;
-    if (wait_ms > 5000) wait_ms = 5000;  // wake regularly for the SD check
-    if (!strcmp(page, "radar")) {
-      int r = radar_tick();
-      if (r >= 0 && r < wait_ms) wait_ms = r < 0 ? 0 : r;
+    int wait_ms = 1000;
+    if (on_radar && rad.n) {
+      int r = (int)((rnext - now_s()) * 1000);
+      wait_ms = r < 0 ? 0 : r < wait_ms ? r : wait_ms;
     }
-    struct pollfd p = {.fd = ts.fd, .events = POLLIN};
-    if (ts.fd >= 0 && poll(&p, 1, wait_ms) > 0) {
+    struct pollfd pf = {.fd = ts.fd, .events = POLLIN};
+    if (ts.fd >= 0 && poll(&pf, 1, wait_ms) > 0) {
       int x, y;
-      if (touch_read(&x, &y)) {
-        const char *pg = tap_page(x, y);
-        if (pg && strcmp(pg, page)) {
-          if (!strcmp(page, "radar")) radar_free();  // ~12 MB; reloaded on the next visit
-          snprintf(page, sizeof page, "%s", pg);
-          next = 0;
-        }
+      char pg[24];
+      if (touch_read(&x, &y) && tap_page_locked(x, y, pg, sizeof pg) && strcmp(pg, page)) {
+        snprintf(page, sizeof page, "%s", pg);
+        pthread_mutex_lock(&mu);
+        snprintf(want, sizeof want, "%s", page);
+        kick = 1, bad = 0;
+        pthread_cond_signal(&wake);
+        pthread_mutex_unlock(&mu);
+        need = 1, shown_rgen = 0;  // the stored copy goes up at once; a fresh one follows
       }
     } else if (ts.fd < 0) {
       usleep(wait_ms * 1000);

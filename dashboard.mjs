@@ -83,7 +83,7 @@ function precipStrip(hours, x, y, w, { title, maxH = 56, n = 12, labelEvery = 3 
     const strong = h.pop >= 25;
     return `<g>
       ${rrect(cx - Math.min(13, colW / 2 - 2), by, Math.min(26, colW - 4), bh, 7, `fill="${strong ? C.cool : C.accentDim}"`)}
-      ${h.pop >= 20 ? `<text x="${cx}" y="${by - 8}" text-anchor="middle" font-size="19" font-weight="700" fill="${C.cool}">${h.pop}%</text>` : ""}
+      ${h.pop >= 20 ? `<text x="${cx}" y="${by - 7}" text-anchor="middle" font-size="${colW < 40 ? 15 : 19}" font-weight="700" fill="${C.cool}">${h.pop}%</text>` : ""}
       ${i % labelEvery === 0 ? `<text x="${cx}" y="${base + 24}" text-anchor="middle" font-size="18" fill="${C.faint}">${esc(h.label)}</text>` : ""}
     </g>`;
   }).join("");
@@ -165,36 +165,35 @@ function pageClock(d, a) {
     }).join("")}`;
 }
 
-// Radar: the top two-thirds of the NWS 600x550 RIDGE map (below its header), stretched to
-// the full height next to the rail, plus the NWS frame timestamp copied 1:1 into the
-// corner. The device client animates the loop GIF into the same box (see /radar.txt).
-export const RADAR = {
-  dx: RAIL_W, dy: 0, dw: 1080, dh: H,   // destination on the page
-  sx: 0, sy: 24, sw: 600, sh: 333,      // source crop of the 600x550 NWS image
-  tx: 336, ty: 526, tw: 264, th: 24,    // NWS timestamp box in the source
-};
-RADAR.tdx = RADAR.dx + RADAR.dw - RADAR.tw - 12;
-RADAR.tdy = RADAR.dy + RADAR.dh - RADAR.th - 12;
-export const radarGeometry = () => ["dx", "dy", "dw", "dh", "sx", "sy", "sw", "sh", "tx", "ty", "tw", "th", "tdx", "tdy"].map((k) => RADAR[k]).join(" ") + "\n";
+// Radar: NOAA's reflectivity mosaic over our dark basemap, San Antonio to Beaumont
+// (tools/radar_basemap.py), filling the height next to the rail. The device client
+// animates the frames into the same box (/radar.txt); this PNG shows the newest one.
+export const RADAR = { dx: RAIL_W, dy: 0, dw: 1080, dh: H };
 
 function pageRadar(d, a) {
   const R = RADAR;
   const [label] = wmo(d.current.code);
   const px = R.dx + R.dw + 36;
-  const img = d.radarHref
-    ? `<defs><image id="rimg" x="0" y="0" width="600" height="550" href="${d.radarHref}"/></defs>
-       <svg x="${R.dx}" y="${R.dy}" width="${R.dw}" height="${R.dh}" viewBox="${R.sx} ${R.sy} ${R.sw} ${R.sh}" preserveAspectRatio="none"><use href="#rimg"/></svg>
-       <svg x="${R.tdx}" y="${R.tdy}" width="${R.tw}" height="${R.th}" viewBox="${R.tx} ${R.ty} ${R.tw} ${R.th}"><use href="#rimg"/></svg>`
-    : `<rect x="${R.dx}" y="${R.dy}" width="${R.dw}" height="${R.dh}" fill="${C.card}"/>
-       <text x="${R.dx + R.dw / 2}" y="${R.dy + R.dh / 2}" text-anchor="middle" font-size="26" fill="${C.faint}">radar unavailable</text>`;
+  const img = (href) => href ? `<image x="${R.dx}" y="${R.dy}" width="${R.dw}" height="${R.dh}" preserveAspectRatio="none" href="${href}"/>` : "";
   return `
-    ${img}
+    <rect x="${R.dx}" y="${R.dy}" width="${R.dw}" height="${R.dh}" fill="#18202f"/>
+    ${img(d.radarBaseHref)}${img(d.radarHref)}
     <text x="${px}" y="70" font-size="26" font-weight="700" fill="${C.sub}" letter-spacing="2">RADAR</text>
-    <text x="${px}" y="104" font-size="20" fill="${C.faint}">${esc(d.radarStation || "")} · reflectivity</text>
+    <text x="${px}" y="104" font-size="20" fill="${C.faint}">${d.radarTime ? `as of ${esc(d.radarTime)}` : "NOAA reflectivity"}</text>
     <text x="${px - 4}" y="250" font-size="128" font-weight="800" fill="${C.ink}">${d.current.temp}<tspan font-size="60" dy="-54" fill="${C.sub}">°</tspan></text>
     <text x="${px}" y="300" font-size="30" font-weight="600" fill="${C.ink}">${esc(label)}</text>
     ${[["Feels", `${d.current.feels}°`], ["Humidity", `${d.current.hum}%`], ["Wind", `${d.current.wind} mph`]]
       .map(([k, v], i) => { const y = 372 + i * 72; return `<text x="${px}" y="${y}" font-size="20" fill="${C.faint}">${esc(k)}</text><text x="${px}" y="${y + 32}" font-size="30" font-weight="700" fill="${C.ink}">${esc(v)}</text>`; }).join("")}`;
+}
+
+// Frame-time labels for the device animation: one 200x40 row per label, newest last.
+export const RADAR_LABEL = { w: 200, h: 40 };
+export function radarLabelsSVG(labels) {
+  const { w, h } = RADAR_LABEL;
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h * labels.length}" font-family="${FONT}">
+  ${labels.map((l, i) => `${rrect(2, i * h + 2, w - 4, h - 4, 10, `fill="${C.bg0}" fill-opacity="0.82"`)}
+    <text x="${w / 2}" y="${i * h + 29}" text-anchor="middle" font-size="23" font-weight="700" fill="${i === labels.length - 1 ? C.accent : C.ink}">${esc(l)}</text>`).join("")}
+</svg>`;
 }
 
 const LEVEL = { ok: "#4cd97b", warn: "#ffc83d", bad: "#ff5a5a" };
