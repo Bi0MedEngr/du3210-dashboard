@@ -17,7 +17,7 @@ set -e
 FACT=$1 PARTS=$2 SECRETS=$3 OUT=$4 KEYFILE=$5
 [ -n "$OUT" ] || { sed -n 2,18p "$0"; exit 2; }
 HERE=$(cd "$(dirname "$0")" && pwd)
-S=$HOME/.claude/skills/rea-companion/scripts
+S=${REA_SCRIPTS:-$HOME/.claude/skills/rea-companion/scripts}  # awimage_*.py, sqfs_vendor_hdr.py
 ROOTFS_MAX=$((5248 * 512))   # sys_partition.fex: rootfs size = 5248 sectors
 
 mkdir -p "$OUT"
