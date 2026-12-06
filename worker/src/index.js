@@ -12,6 +12,20 @@ import rajdhaniR from "../../fonts/Rajdhani-Regular.ttf";
 import rajdhaniB from "../../fonts/Rajdhani-Bold.ttf";
 import monoR from "../../fonts/JetBrainsMono-Regular.ttf";
 import monoB from "../../fonts/JetBrainsMono-Bold.ttf";
+import comicR from "../../fonts/ComicNeue-Regular.ttf";
+import comicB from "../../fonts/ComicNeue-Bold.ttf";
+import fancyR from "../../fonts/MonsieurLaDoulaise-Regular.ttf";
+import fancyB from "../../fonts/MonsieurLaDoulaise-Bold.ttf";
+import blobsR from "../../fonts/FlowCircular-Regular.ttf";
+import blobsB from "../../fonts/FlowCircular-Bold.ttf";
+import creepyR from "../../fonts/Creepster-Regular.ttf";
+import creepyB from "../../fonts/Creepster-Bold.ttf";
+import arcadeR from "../../fonts/PressStart2P-Regular.ttf";
+import arcadeB from "../../fonts/PressStart2P-Bold.ttf";
+import gothicR from "../../fonts/UnifrakturMaguntia-Regular.ttf";
+import gothicB from "../../fonts/UnifrakturMaguntia-Bold.ttf";
+import neonR from "../../fonts/Monoton-Regular.ttf";
+import neonB from "../../fonts/Monoton-Bold.ttf";
 import { renderSVG, ALL_PAGES, FONTS, tapTargets, RADAR, radarLabelsSVG } from "../../dashboard.mjs";
 import { resolveConfig, getWeather, buildData, SAMPLE, buildClaude, radarCapsUrl, radarFrameUrl, radarTimes, radarLabel, RADAR_TIME } from "../../data.mjs";
 import radarBasePng from "../assets/radar_base.png";
@@ -21,9 +35,11 @@ import RADAR_AREA from "../assets/radar_area.json";
 const FONT_FILES = {
   dejavu: [dejavuR, dejavuB], inter: [interR, interB], nunito: [nunitoR, nunitoB],
   barlow: [barlowR, barlowB], rajdhani: [rajdhaniR, rajdhaniB], mono: [monoR, monoB],
+  comic: [comicR, comicB], fancy: [fancyR, fancyB], blobs: [blobsR, blobsB], creepy: [creepyR, creepyB],
+  arcade: [arcadeR, arcadeB], gothic: [gothicR, gothicB], neon: [neonR, neonB],
 };
 const fontBufs = (ids) => [...new Set(["dejavu", ...ids])].flatMap((id) => FONT_FILES[id].map((b) => new Uint8Array(b)));
-const fontParam = (url) => (FONT_FILES[url.searchParams.get("font")] ? url.searchParams.get("font") : "dejavu");
+const fontParam = (url) => (FONT_FILES[url.searchParams.get("font")] ? url.searchParams.get("font") : FONTS[0].id);
 
 let wasmReady;
 let radarBaseHref;  // data: URL of the basemap, built once per isolate

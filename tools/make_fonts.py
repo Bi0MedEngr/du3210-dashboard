@@ -18,8 +18,21 @@ FAMILIES = {  # family: (source(s), extra axes to pin)
     "JetBrains Mono": ("JetBrainsMono[wght].ttf", {}),
     "Barlow": (("Barlow-Regular.ttf", "Barlow-Bold.ttf"), {}),
     "Rajdhani": (("Rajdhani-Regular.ttf", "Rajdhani-Bold.ttf"), {}),
-    "DejaVu Sans": (("DejaVuSans.ttf", "DejaVuSans-Bold.ttf"), {}),  # the default, and the fallback
+    "DejaVu Sans": (("DejaVuSans.ttf", "DejaVuSans-Bold.ttf"), {}),  # the fallback
+    # The goofy ones. A one-weight family serves as its own Bold.
+    "Comic Neue": (("ComicNeue-Regular.ttf", "ComicNeue-Bold.ttf"), {}),
+    "Monsieur La Doulaise": (("MonsieurLaDoulaise-Regular.ttf",) * 2, {}),
+    "Flow Circular": (("FlowCircular-Regular.ttf",) * 2, {}),
+    "Creepster": (("Creepster-Regular.ttf",) * 2, {}),
+    "Press Start 2P": (("PressStart2P-Regular.ttf",) * 2, {}),
+    "UnifrakturMaguntia": (("UnifrakturMaguntia-Book.ttf",) * 2, {}),
+    "Monoton": (("Monoton-Regular.ttf",) * 2, {}),
 }
+SAMPLE = "7:42 PM Saturday, December 5  Partly cloudy 76 Feels Humidity Wind 11 mph"
+
+def width(font):  # advance of SAMPLE in em
+    cmap, hmtx, upm = font.getBestCmap(), font["hmtx"], font["head"].unitsPerEm
+    return sum(hmtx[cmap[ord(c)]][0] for c in SAMPLE if ord(c) in cmap) / upm
 UNICODES = list(range(0x20, 0x7F)) + list(range(0xA0, 0x100)) + [0x2013, 0x2014, 0x2022, 0x2026, 0x2212]
 
 def name(font, family, style):
@@ -37,6 +50,7 @@ def name(font, family, style):
 
 def main(src, out):
     os.makedirs(out, exist_ok=True)
+    ref = width(TTFont(os.path.join(src, "DejaVuSans-Bold.ttf")))
     for family, (files, pins) in FAMILIES.items():
         for i, style in enumerate(("Regular", "Bold")):
             if isinstance(files, tuple):
@@ -53,7 +67,8 @@ def main(src, out):
             name(font, family, style)
             p = os.path.join(out, f"{family.replace(' ', '')}-{style}.ttf")
             font.save(p)
-            print(p, os.path.getsize(p))
+            # scale: font sizes multiplier so text is no wider than DejaVu Sans (see FONTS)
+            print(f"{p} {os.path.getsize(p)} bytes, scale {min(1.0, ref / width(font)):.2f}")
 
 if __name__ == "__main__":
     if len(sys.argv) != 3:

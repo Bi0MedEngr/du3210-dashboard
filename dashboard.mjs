@@ -1,14 +1,23 @@
 export const W = 1600, H = 600;
 export const RAIL_W = 200;
 export const FONT = "'DejaVu Sans', Helvetica, Arial, sans-serif";
-// Selectable fonts (Settings page). Files: fonts/<file>-{Regular,Bold}.ttf from tools/make_fonts.py.
+// Selectable fonts (Settings page); the first is the default. Files: fonts/<file>-{Regular,Bold}.ttf
+// from tools/make_fonts.py, which also prints scale (font sizes x scale keeps text no wider
+// than DejaVu Sans, which the layouts were drawn for).
 export const FONTS = [
-  { id: "dejavu", name: "DejaVu Sans", family: "DejaVu Sans", file: "DejaVuSans" },
   { id: "inter", name: "Inter", family: "Inter", file: "Inter" },
+  { id: "dejavu", name: "DejaVu Sans", family: "DejaVu Sans", file: "DejaVuSans" },
   { id: "nunito", name: "Nunito", family: "Nunito", file: "Nunito" },
   { id: "barlow", name: "Barlow", family: "Barlow", file: "Barlow" },
   { id: "rajdhani", name: "Rajdhani", family: "Rajdhani", file: "Rajdhani" },
   { id: "mono", name: "JetBrains Mono", family: "JetBrains Mono", file: "JetBrainsMono" },
+  { id: "comic", name: "Comic Neue", family: "Comic Neue", file: "ComicNeue" },
+  { id: "fancy", name: "Monsieur La Doulaise", family: "Monsieur La Doulaise", file: "MonsieurLaDoulaise" },
+  { id: "blobs", name: "Flow Circular", family: "Flow Circular", file: "FlowCircular" },
+  { id: "creepy", name: "Creepster", family: "Creepster", file: "Creepster" },
+  { id: "arcade", name: "Press Start 2P", family: "Press Start 2P", file: "PressStart2P", scale: 0.6 },
+  { id: "gothic", name: "UnifrakturMaguntia", family: "UnifrakturMaguntia", file: "UnifrakturMaguntia" },
+  { id: "neon", name: "Monoton", family: "Monoton", file: "Monoton", scale: 0.98 },
 ];
 export const fontById = (id) => FONTS.find((f) => f.id === id) || FONTS[0];
 const fontStack = (id) => `'${fontById(id).family}', 'DejaVu Sans', sans-serif`;
@@ -212,24 +221,27 @@ export function radarLabelsSVG(labels, font) {
 // ---- settings
 // Font cards, 3 x 2. Tapping one sends "set:font=<id>" (client-side setting, see dash.c).
 export function settingsCards() {
-  const x0 = RAIL_W + 44, y0 = 104, gap = 24, cols = 3, w = (W - x0 - 44 - gap * (cols - 1)) / cols, h = 196;
+  const x0 = RAIL_W + 44, y0 = 92, gap = 16, cols = 5, w = (W - x0 - 44 - gap * (cols - 1)) / cols, h = 140;
   return FONTS.map((f, i) => ({ font: f, x: Math.round(x0 + (i % cols) * (w + gap)), y: y0 + Math.floor(i / cols) * (h + gap), w: Math.round(w), h }));
 }
 
 function pageSettings(d) {
   const cur = fontById(d.fontId).id;
   return settingsCards().map(({ font, x, y, w, h }) => {
-    const on = font.id === cur;
+    const on = font.id === cur, k = font.scale || 1, fs = (n) => Math.round(n * k);
     return `<g font-family="${fontStack(font.id)}">
-      ${rrect(x, y, w, h, 20, `fill="${on ? C.accentDim : C.card}" stroke="${on ? C.accent : C.cardEdge}" stroke-width="${on ? 3 : 1.5}"`)}
-      <text x="${x + 28}" y="${y + 104}" font-size="88" font-weight="800" fill="${C.ink}">${esc(d.time.hhmm)}<tspan font-size="36" fill="${C.sub}" dx="8">${esc(d.time.ampm)}</tspan></text>
-      <text x="${x + 30}" y="${y + 154}" font-size="27" font-weight="700" fill="${on ? C.accent : C.sub}">${esc(font.name)}</text>
-      <text x="${x + 30}" y="${y + 182}" font-size="19" fill="${C.faint}">${d.current.temp}° ${esc(wmo(d.current.code)[0])}</text>
-      ${on ? `<circle cx="${x + w - 34}" cy="${y + 34}" r="15" fill="${C.accent}"/><path d="M${x + w - 41} ${y + 34} l5 5 l9 -10" fill="none" stroke="${C.bg0}" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>` : ""}
+      ${rrect(x, y, w, h, 18, `fill="${on ? C.accentDim : C.card}" stroke="${on ? C.accent : C.cardEdge}" stroke-width="${on ? 3 : 1.5}"`)}
+      <clipPath id="sc${font.id}">${rrect(x, y, w, h, 18, "")}</clipPath>
+      <g clip-path="url(#sc${font.id})">
+        <text x="${x + 20}" y="${y + 70}" font-size="${fs(58)}" font-weight="800" fill="${C.ink}">${esc(d.time.hhmm)}<tspan font-size="${fs(24)}" fill="${C.sub}" dx="6">${esc(d.time.ampm)}</tspan></text>
+        <text x="${x + 21}" y="${y + 104}" font-size="${fs(font.name.length > 14 ? 17 : 21)}" font-weight="700" fill="${on ? C.accent : C.sub}">${esc(font.name)}</text>
+        <text x="${x + 21}" y="${y + 127}" font-size="${fs(16)}" fill="${C.faint}">${d.current.temp}° ${esc(wmo(d.current.code)[0])}</text>
+      </g>
+      ${on ? `<circle cx="${x + w - 24}" cy="${y + 24}" r="12" fill="${C.accent}"/><path d="M${x + w - 30} ${y + 24} l4 4 l8 -9" fill="none" stroke="${C.bg0}" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>` : ""}
     </g>`;
-  }).join("") + `<text x="${RAIL_W + 44}" y="${H - 28}" font-size="20" fill="${C.faint}">Font for every page. Saved on the mirror.</text>`;
+  }).join("") + `<text x="${RAIL_W + 44}" y="${H - 22}" font-size="20" fill="${C.faint}" font-family="${fontStack("inter")}">Font for every page, saved on the mirror. Some are silly on purpose.</text>`;
 }
-export const SETTINGS = { id: "settings", label: "Settings", render: pageSettings, header: () => ({ left: "SETTINGS · FONT", right: "" }) };
+export const SETTINGS = { id: "settings", label: "Settings", render: pageSettings, noScale: true, header: () => ({ left: "SETTINGS · FONT", right: "" }) };
 export const ALL_PAGES = () => [...PAGES, SETTINGS];
 
 // Top-right cog that opens Settings (tap target in tapTargets).
@@ -351,13 +363,15 @@ export function renderSVG(d, opts = {}) {
   const page = pages.find((p) => p.id === active);
   const a = { x: RAIL_W, y: 0, w: W - RAIL_W, h: H };
   const hdr = page.header ? page.header(d) : { left: d.place.toUpperCase(), right: `updated ${d.updated}` };
+  const k = fontById(opts.font).scale || 1;
+  const sc = (svg) => (k === 1 ? svg : svg.replace(/font-size="([\d.]+)"/g, (_, n) => `font-size="${Math.round(n * k * 10) / 10}"`));
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" font-family="${fontStack(opts.font)}">
   <defs><linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${C.bg1}"/><stop offset="1" stop-color="${C.bg0}"/></linearGradient></defs>
   <rect width="${W}" height="${H}" fill="url(#bg)"/>
-  <text x="${a.x + 44}" y="58" font-size="25" font-weight="700" fill="${C.sub}" letter-spacing="2">${esc(hdr.left)}</text>
-  <text x="${W - 84}" y="58" text-anchor="end" font-size="21" fill="${C.faint}">${esc(hdr.right)}</text>
+  ${sc(`<text x="${a.x + 44}" y="58" font-size="25" font-weight="700" fill="${C.sub}" letter-spacing="2">${esc(hdr.left)}</text>
+  <text x="${W - 84}" y="58" text-anchor="end" font-size="21" fill="${C.faint}">${esc(hdr.right)}</text>`)}
   ${opts.cog === false ? "" : cog(active === "settings")}
-  ${page.render(d, a)}
-  ${rail(active, d.claude)}
+  ${page.noScale ? page.render(d, a) : sc(page.render(d, a))}
+  ${sc(rail(active, d.claude))}
 </svg>`;
 }
