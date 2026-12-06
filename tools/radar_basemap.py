@@ -12,7 +12,7 @@ import json, math, os, sys
 import shapefile
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
-W, H, SS = 1080, 600, 3                      # output size, supersampling
+W, H, SS = 1044, 564, 3                      # output size (dashboard.mjs RADAR box), supersampling
 WEST, EAST, NORTH = -99.0, -93.8, 31.45      # San Antonio .. Beaumont, top just above Lufkin
 LAND, WATER, COUNTY, BORDER, ROAD, INK = (24, 32, 48), (14, 30, 56), (50, 60, 80), (120, 134, 160), (178, 60, 64), (168, 182, 206)
 CITIES = [("San Antonio", -98.49, 29.42), ("Austin", -97.74, 30.27), ("Bryan", -96.37, 30.67),

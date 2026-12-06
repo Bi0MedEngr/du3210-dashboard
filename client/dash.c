@@ -30,6 +30,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <math.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -570,13 +571,13 @@ static int fetch_page(const char *name) {
 }
 
 // ---------------------------------------------------------------- radar
-// /radar.txt: "dx dy dw dh", "base PATH", "labels PATH", "frame PATH" x n (oldest first).
+// /radar.txt: "dx dy dw dh [r]" (r = corner radius), "base PATH", "labels PATH", "frame PATH" x n (oldest first).
 // Each frame is NOAA's transparent reflectivity PNG for the box, composited over the
 // basemap here; labels.png holds one time label per frame, stacked.
 #define RMAX 16
 typedef struct { char path[112]; uint8_t *rgb; } rframe_t;
 static struct {
-  int g[4], n, lw, lh;
+  int g[5], n, lw, lh;
   rframe_t fr[RMAX];
   uint8_t *labels;  // RGBA, lw x lh*n
   double at, retry;
@@ -607,10 +608,10 @@ static void radar_fetch(void) {
   if (!txt) return;
   txt = realloc(txt, n + 1);
   txt[n] = 0;
-  int g[4], nf = 0;
+  int g[5] = {0}, nf = 0;
   char bpath[112] = "", lpath[400] = "", fpath[RMAX][112];
   char *save = NULL, *line = strtok_r(txt, "\n", &save);
-  if (!line || sscanf(line, "%d %d %d %d", &g[0], &g[1], &g[2], &g[3]) != 4 || g[2] <= 0 || g[3] <= 0) {
+  if (!line || sscanf(line, "%d %d %d %d %d", &g[0], &g[1], &g[2], &g[3], &g[4]) < 4 || g[2] <= 0 || g[3] <= 0) {
     free(txt);
     return (void)logf_("radar.txt: bad geometry");
   }
@@ -678,9 +679,17 @@ static void radar_paint(int i) {
   if (i < 0 || i >= rad.n || !rad.fr[i].rgb) return;
   const int *g = rad.g;
   const uint8_t *f = rad.fr[i].rgb;
-  for (int y = 0; y < g[3]; y++)
-    for (int x = 0; x < g[2]; x++, f += 3) plot(g[0] + x, g[1] + y, pack(f[0], f[1], f[2]));
-  int lx = g[0] + g[2] - rad.lw - 14, ly = g[1] + g[3] - rad.lh - 30;
+  int r = g[4] > 0 && g[4] * 2 < g[3] ? g[4] : 0;
+  for (int y = 0; y < g[3]; y++) {
+    int in = 0;  // rounded corners: leave the page's pixels outside the arc
+    if (r && (y < r || y >= g[3] - r)) {
+      double dy = (y < r ? r - y : y - (g[3] - r) + 1) - 0.5;
+      in = (int)(r - sqrt((double)r * r - dy * dy) + 0.5);
+    }
+    const uint8_t *row = f + (size_t)y * g[2] * 3;
+    for (int x = in; x < g[2] - in; x++) plot(g[0] + x, g[1] + y, pack(row[x * 3], row[x * 3 + 1], row[x * 3 + 2]));
+  }
+  int lx = g[0] + 14, ly = g[1] + g[3] - rad.lh - 30;  // bottom left: open country SE of San Antonio
   if (rad.labels) {
     const uint8_t *L = rad.labels + (size_t)i * rad.lw * rad.lh * 4;
     for (int y = 0; y < rad.lh; y++)
@@ -692,7 +701,7 @@ static void radar_paint(int i) {
         plot(lx + x, ly + y, pack(c[0], c[1], c[2]));
       }
   }
-  int bw = rad.lw ? rad.lw - 4 : 196, bx = g[0] + g[2] - bw - 16, seg = (bw - 4 * (rad.n - 1)) / rad.n;
+  int bw = rad.lw ? rad.lw - 4 : 196, bx = lx + 2, seg = (bw - 4 * (rad.n - 1)) / rad.n;
   for (int k = 0; k < rad.n; k++) {
     int on = k == i, past = k < i;
     fill(bx + k * (seg + 4), g[1] + g[3] - 20, seg, 6, on ? 74 : past ? 44 : 34, on ? 168 : past ? 84 : 44, on ? 255 : past ? 140 : 64);

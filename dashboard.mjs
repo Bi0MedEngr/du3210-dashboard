@@ -168,16 +168,18 @@ function pageClock(d, a) {
 // Radar: NOAA's reflectivity mosaic over our dark basemap, San Antonio to Beaumont
 // (tools/radar_basemap.py), filling the height next to the rail. The device client
 // animates the frames into the same box (/radar.txt); this PNG shows the newest one.
-export const RADAR = { dx: RAIL_W, dy: 0, dw: 1080, dh: H };
+export const RADAR = { dx: RAIL_W + 18, dy: 18, dw: 1044, dh: H - 36, r: 16 };  // must match tools/radar_basemap.py
 
 function pageRadar(d, a) {
   const R = RADAR;
   const [label] = wmo(d.current.code);
-  const px = R.dx + R.dw + 36;
-  const img = (href) => href ? `<image x="${R.dx}" y="${R.dy}" width="${R.dw}" height="${R.dh}" preserveAspectRatio="none" href="${href}"/>` : "";
+  const px = R.dx + R.dw + 30;
+  const img = (href) => href ? `<image x="${R.dx}" y="${R.dy}" width="${R.dw}" height="${R.dh}" preserveAspectRatio="none" clip-path="url(#rclip)" href="${href}"/>` : "";
   return `
-    <rect x="${R.dx}" y="${R.dy}" width="${R.dw}" height="${R.dh}" fill="#18202f"/>
+    <clipPath id="rclip">${rrect(R.dx, R.dy, R.dw, R.dh, R.r, "")}</clipPath>
+    ${rrect(R.dx, R.dy, R.dw, R.dh, R.r, `fill="#18202f"`)}
     ${img(d.radarBaseHref)}${img(d.radarHref)}
+    ${rrect(R.dx - 1, R.dy - 1, R.dw + 2, R.dh + 2, R.r + 1, `fill="none" stroke="${C.cardEdge}" stroke-width="2"`)}
     <text x="${px}" y="70" font-size="26" font-weight="700" fill="${C.sub}" letter-spacing="2">RADAR</text>
     <text x="${px}" y="104" font-size="20" fill="${C.faint}">${d.radarTime ? `as of ${esc(d.radarTime)}` : "NOAA reflectivity"}</text>
     <text x="${px - 4}" y="250" font-size="128" font-weight="800" fill="${C.ink}">${d.current.temp}<tspan font-size="60" dy="-54" fill="${C.sub}">°</tspan></text>

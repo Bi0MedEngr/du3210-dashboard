@@ -75,7 +75,7 @@ export default {
     if (url.pathname === "/radar.txt") {
       const times = await radarFrameTimes();
       const labels = times.map((t) => radarLabel(t, cfg.tz));
-      const body = `${RADAR.dx} ${RADAR.dy} ${RADAR.dw} ${RADAR.dh}\nbase /radar/base.png\n` +
+      const body = `${RADAR.dx} ${RADAR.dy} ${RADAR.dw} ${RADAR.dh} ${RADAR.r}\nbase /radar/base.png\n` +
         (times.length ? `labels /radar/labels.png?l=${labels.map(encodeURIComponent).join(",")}\n` : "") +
         times.map((t) => `frame /radar/f?t=${t}\n`).join("");
       return new Response(body, { headers: { "content-type": "text/plain", "cache-control": "no-store" } });
