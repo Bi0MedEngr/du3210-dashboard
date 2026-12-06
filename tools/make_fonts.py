@@ -33,7 +33,7 @@ SAMPLE = "7:42 PM Saturday, December 5  Partly cloudy 76 Feels Humidity Wind 11 
 def width(font):  # advance of SAMPLE in em
     cmap, hmtx, upm = font.getBestCmap(), font["hmtx"], font["head"].unitsPerEm
     return sum(hmtx[cmap[ord(c)]][0] for c in SAMPLE if ord(c) in cmap) / upm
-UNICODES = list(range(0x20, 0x7F)) + list(range(0xA0, 0x100)) + [0x2013, 0x2014, 0x2022, 0x2026, 0x2212]
+UNICODES = list(range(0x20, 0x7F)) + list(range(0xA0, 0x250)) + list(range(0x2010, 0x2027)) + [0x2032, 0x2033, 0x2122, 0x2212]  # Latin + Latin Extended, dashes, quotes
 
 def name(font, family, style):
     t = font["name"]

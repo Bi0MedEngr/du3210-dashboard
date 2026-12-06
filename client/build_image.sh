@@ -8,12 +8,14 @@
 #   - img_config.fex: same new version, so the updater accepts it
 # Everything else (kernel, usr, the stock app, the updater) is byte-identical.
 #
-# Usage: build_image.sh FACTORY.img PARTS_DIR WIFI_SECRETS_H OUT_DIR
+# Usage: build_image.sh FACTORY.img PARTS_DIR WIFI_SECRETS_H OUT_DIR [DASH_KEY_FILE]
 #   PARTS_DIR is the factory image unpacked with awimage_unpack.py.
+#   DASH_KEY_FILE (optional) holds the dashboard key; it is added to dash.conf as DASH_KEY.
+#   Keep it out of the repo: the image is private, the repo is public.
 # Needs: zig (via build.sh), squashfs-tools, python3, the rea-companion scripts.
 set -e
-FACT=$1 PARTS=$2 SECRETS=$3 OUT=$4
-[ -n "$OUT" ] || { sed -n 2,16p "$0"; exit 2; }
+FACT=$1 PARTS=$2 SECRETS=$3 OUT=$4 KEYFILE=$5
+[ -n "$OUT" ] || { sed -n 2,18p "$0"; exit 2; }
 HERE=$(cd "$(dirname "$0")" && pwd)
 S=$HOME/.claude/skills/rea-companion/scripts
 ROOTFS_MAX=$((5248 * 512))   # sys_partition.fex: rootfs size = 5248 sectors
@@ -37,8 +39,15 @@ mkdir -p "$W/root/etc/dash"
 cp "$HERE/device/tc_hook" "$W/root/etc/tc_hook"
 cp "$HERE/out/dash" "$HERE/device/run.sh" "$HERE/device/diag.sh" "$HERE/device/dash.conf" "$W/root/etc/dash/"
 python3 -I "$HERE/make_wpa.py" "$SECRETS" "$W/root/etc/dash/wpa.conf"
+if [ -n "$KEYFILE" ]; then
+  K=$(tr -d ' \r\n' < "$KEYFILE")
+  case "$K" in *[!A-Za-z0-9_-]*|"") echo "bad key file"; exit 1 ;; esac
+  printf '\n# Dashboard key (from the build, not the repo)\nDASH_KEY=%s\n' "$K" >> "$W/root/etc/dash/dash.conf"
+  echo "dash.conf: DASH_KEY added"
+fi
 chmod 755 "$W/root/etc/dash" "$W/root/etc/dash/dash" "$W/root/etc/dash/run.sh" "$W/root/etc/dash/diag.sh"
-chmod 644 "$W/root/etc/tc_hook" "$W/root/etc/dash/dash.conf"
+chmod 644 "$W/root/etc/tc_hook"
+chmod 600 "$W/root/etc/dash/dash.conf"
 chmod 600 "$W/root/etc/dash/wpa.conf"
 sed -i '' -e "s/^version=.*/version=$V/" -e "s/^datetime=.*/datetime=$D/" "$W/root/etc/img_config.cfg"
 

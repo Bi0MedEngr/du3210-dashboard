@@ -96,7 +96,7 @@ else
   SDPID=$!
 fi
 [ "$MODE" = test ] && DASH_SD=/nonexistent  # never start a firmware update from a test
-export DASH_URL DASH_REFRESH DASH_ROTATE DASH_TOUCH DASH_SD DASH_PRESENT
+export DASH_URL DASH_REFRESH DASH_ROTATE DASH_TOUCH DASH_SD DASH_PRESENT DASH_KEY
 
 wifi_up
 ADB_TRANSPORT_PORT=5555 /bin/adbd >/dev/null 2>&1 &

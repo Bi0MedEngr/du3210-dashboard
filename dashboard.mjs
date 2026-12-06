@@ -86,6 +86,7 @@ function navIcon(key, x, y, s, col) {
     case "hourly": return g(`<line x1="20" y1="80" x2="20" y2="56"/><line x1="40" y1="80" x2="40" y2="40"/><line x1="60" y1="80" x2="60" y2="28"/><line x1="80" y1="80" x2="80" y2="50"/>`);
     case "clock": return g(`<circle cx="50" cy="50" r="34"/><path d="M50 30 v22 l14 10"/>`);
     case "claude": return g(`<path d="M16 70 A36 36 0 1 1 84 70"/><path d="M50 64 L68 38"/><circle cx="50" cy="64" r="4"/>`);
+    case "music": return g(`<path d="M38 74 V26 L80 18 V66"/><circle cx="28" cy="74" r="11"/><circle cx="70" cy="66" r="11"/>`);
     case "radar": return g(`<circle cx="50" cy="50" r="12"/><path d="M50 50 L50 14 A36 36 0 0 1 82 68" /><circle cx="50" cy="50" r="30" stroke-opacity="0.5"/>`);
     default: return g(`<circle cx="50" cy="50" r="30"/>`);
   }
@@ -218,6 +219,59 @@ export function radarLabelsSVG(labels, font) {
 </svg>`;
 }
 
+// ---- music (Spotify, see worker/src/spotify.js)
+const MUSIC = { artX: RAIL_W + 44, artY: 92, art: 448, colX: RAIL_W + 44 + 448 + 56 };
+MUSIC.colW = W - 44 - MUSIC.colX;
+// Control buttons: [action, cx, cy, r]; tap rows in tapTargets(3).
+export function musicButtons() {
+  const cx = MUSIC.colX + MUSIC.colW / 2, cy = 470;
+  return [["prev", cx - 170, cy, 50], ["toggle", cx, cy, 66], ["next", cx + 170, cy, 50]];
+}
+const fit = (text, size, width) => {  // rough truncation; no text metrics in SVG
+  const max = Math.max(4, Math.floor(width / (size * 0.52)));
+  return text.length > max ? text.slice(0, max - 1).trimEnd() + "\u2026" : text;
+};
+const mmss = (ms) => `${Math.floor(ms / 60000)}:${String(Math.floor(ms / 1000) % 60).padStart(2, "0")}`;
+
+function musicButton(act, cx, cy, r, playing) {
+  const glyph = act === "toggle"
+    ? (playing ? `<rect x="${cx - 18}" y="${cy - 24}" width="12" height="48" rx="3"/><rect x="${cx + 6}" y="${cy - 24}" width="12" height="48" rx="3"/>`
+               : `<path d="M${cx - 14} ${cy - 26} L${cx + 26} ${cy} L${cx - 14} ${cy + 26} Z"/>`)
+    : act === "next"
+      ? `<path d="M${cx - 18} ${cy - 18} L${cx + 6} ${cy} L${cx - 18} ${cy + 18} Z"/><rect x="${cx + 8}" y="${cy - 18}" width="8" height="36" rx="2"/>`
+      : `<path d="M${cx + 18} ${cy - 18} L${cx - 6} ${cy} L${cx + 18} ${cy + 18} Z"/><rect x="${cx - 16}" y="${cy - 18}" width="8" height="36" rx="2"/>`;
+  const main = act === "toggle";
+  return `<circle cx="${cx}" cy="${cy}" r="${r}" fill="${main ? C.accent : C.card}" stroke="${main ? C.accent : C.cardEdge}" stroke-width="2"/>
+    <g fill="${main ? C.bg0 : C.ink}">${glyph}</g>`;
+}
+
+function pageMusic(d) {
+  const m = d.music, M = MUSIC;
+  const message = (title, sub) => `
+    ${rrect(M.artX, M.artY, M.art, M.art, 24, `fill="${C.card}" stroke="${C.cardEdge}" stroke-width="1.5"`)}
+    ${navIcon("music", M.artX + M.art / 2 - 80, M.artY + M.art / 2 - 80, 160, C.faint)}
+    <text x="${M.colX}" y="230" font-size="48" font-weight="800" fill="${C.ink}">${esc(title)}</text>
+    <text x="${M.colX}" y="282" font-size="26" fill="${C.sub}">${esc(sub)}</text>`;
+  if (!m || m.setup) return message("Spotify isn't set up", "Add the Spotify app secrets to the Worker.");
+  if (!m.linked) return message("Spotify isn't linked", "Open /spotify/login on the dashboard's URL.");
+  if (m.error) return message("Spotify didn't answer", `Error ${m.error}; trying again shortly.`);
+  const buttons = musicButtons().map(([act, cx, cy, r]) => musicButton(act, cx, cy, r, m.playing)).join("");
+  if (m.idle) return message("Nothing playing", "Start something on any Spotify device.") + buttons;
+  const p = m.duration ? Math.min(1, m.progress / m.duration) : 0;
+  return `
+    <clipPath id="art">${rrect(M.artX, M.artY, M.art, M.art, 24, "")}</clipPath>
+    ${rrect(M.artX, M.artY, M.art, M.art, 24, `fill="${C.card}"`)}
+    ${m.artHref ? `<image x="${M.artX}" y="${M.artY}" width="${M.art}" height="${M.art}" preserveAspectRatio="xMidYMid slice" clip-path="url(#art)" href="${m.artHref}"/>` : navIcon("music", M.artX + M.art / 2 - 80, M.artY + M.art / 2 - 80, 160, C.faint)}
+    <text x="${M.colX}" y="176" font-size="56" font-weight="800" fill="${C.ink}">${esc(fit(m.track, 56, M.colW))}</text>
+    <text x="${M.colX}" y="230" font-size="34" font-weight="600" fill="${C.sub}">${esc(fit(m.artist, 34, M.colW))}</text>
+    <text x="${M.colX}" y="272" font-size="24" fill="${C.faint}">${esc(fit(m.album, 24, M.colW))}</text>
+    ${rrect(M.colX, 330, M.colW, 10, 5, `fill="${C.accentDim}"`)}
+    ${p > 0 ? rrect(M.colX, 330, Math.max(10, M.colW * p), 10, 5, `fill="${m.playing ? C.accent : C.sub}"`) : ""}
+    <text x="${M.colX}" y="374" font-size="21" fill="${C.faint}">${mmss(m.progress)}</text>
+    <text x="${M.colX + M.colW}" y="374" text-anchor="end" font-size="21" fill="${C.faint}">${mmss(m.duration)}</text>
+    ${buttons}`;
+}
+
 // ---- settings
 // Font cards, 3 x 2. Tapping one sends "set:font=<id>" (client-side setting, see dash.c).
 export function settingsCards() {
@@ -300,6 +354,7 @@ export const PAGES = [
   { id: "hourly", label: "Hourly", nav: "hourly", render: pageHourly },
   { id: "radar", label: "Radar", nav: "radar", render: pageRadar, header: () => ({ left: "", right: "" }) },
   { id: "clock", label: "Clock", nav: "clock", render: pageClock },
+  { id: "music", label: "Music", nav: "music", render: pageMusic, header: (d) => ({ left: "NOW PLAYING", right: d.music && d.music.device ? `on ${d.music.device}` : "" }) },
   { id: "claude", label: "Claude", nav: "claude", render: pageClaude, header: (d) => ({ left: "CLAUDE CODE USAGE", right: d.claude && !d.claude.sample ? `updated ${ago(d.claude.age)}` : "" }) },
 ];
 
@@ -329,6 +384,10 @@ export function tapTargets(v = 1) {
   const top = railTop(), slotH = railSlotH();
   const rows = [[0, 0, RAIL_W, top, "claude"]];
   PAGES.forEach((p, i) => rows.push([0, top + i * slotH, RAIL_W, i === PAGES.length - 1 ? H - (top + i * slotH) : slotH, p.id]));
+  if (v >= 3) {  // per-page refresh hints and Music controls ("act:" targets)
+    rows.push(["!", "refresh", "music", 5]);
+    musicButtons().forEach(([act, cx, cy, r]) => rows.push([cx - r - 14, cy - r - 14, 2 * r + 28, 2 * r + 28, `act:${act}`, "music"]));
+  }
   if (v >= 2) {
     rows.push([W - 100, 0, 100, 100, "settings"]);
     settingsCards().forEach((c) => rows.push([c.x, c.y, c.w, c.h, `set:font=${c.font.id}`, "settings"]));

@@ -18,3 +18,8 @@ RELAY_URL = "https://claude-relay.kris-hoffman.workers.dev"
 # Secrets (not in this file):
 #   RELAY_TOKEN - same token as the claude-relay Worker; set with ./set-secrets.sh
 #   DASH_KEY    - optional; when set, the Claude page and /claude.json need ?key=<DASH_KEY>
+
+# Spotify refresh token + cached access token (src/spotify.js).
+[[kv_namespaces]]
+binding = "DASH_KV"
+id = "f65bac8b3b7d4753a2eae71bbe5f5c19"

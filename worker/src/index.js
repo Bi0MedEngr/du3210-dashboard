@@ -30,6 +30,7 @@ import { renderSVG, ALL_PAGES, FONTS, tapTargets, RADAR, radarLabelsSVG } from "
 import { resolveConfig, getWeather, buildData, SAMPLE, buildClaude, radarCapsUrl, radarFrameUrl, radarTimes, radarLabel, RADAR_TIME } from "../../data.mjs";
 import radarBasePng from "../assets/radar_base.png";
 import RADAR_AREA from "../assets/radar_area.json";
+import { spotifyRoute, nowPlaying } from "./spotify.js";
 
 // Subset fonts (tools/make_fonts.py); DejaVu Sans is always loaded as the fallback.
 const FONT_FILES = {
@@ -101,6 +102,7 @@ export default {
     if (url.pathname === "/health") return new Response("ok");
     if (url.pathname === "/layout.txt") return new Response(tapTargets(Number(url.searchParams.get("v")) || 1), { headers: { "content-type": "text/plain", "cache-control": "no-store" } });
 
+    if (url.pathname.startsWith("/spotify/")) return spotifyRoute(url, env, keyOk(url, env));
     const cfg = resolveConfig(url.search);
     const font = fontParam(url);
     // Device radar animation (see client radar_fetch): geometry, basemap, frame list.
@@ -134,7 +136,7 @@ export default {
 
     const cacheKey = `${url.search}|${keyOk(url, env)}`;
     const hit = RENDERED.get(cacheKey);
-    if (hit && Date.now() - hit.at < RENDER_TTL_MS) return pngResponse(hit.png);
+    if (hit && Date.now() - hit.at < (page === "music" ? 3000 : RENDER_TTL_MS)) return pngResponse(hit.png);
 
     let data;
     try {
@@ -159,6 +161,18 @@ export default {
     }
 
     data.claude = keyOk(url, env) ? await claudeUsage(env, cfg) : null;
+    if (page === "music") {
+      // What's playing is private: like the Claude data, only with the key (when one is set).
+      try {
+        data.music = keyOk(url, env) ? await nowPlaying(env) : { linked: false };
+        if (data.music.artUrl) {
+          const r = await fetch(data.music.artUrl, { cf: { cacheTtl: 86400, cacheEverything: true } });
+          if (r.ok) data.music.artHref = `data:${r.headers.get("content-type") || "image/jpeg"};base64,${b64(new Uint8Array(await r.arrayBuffer()))}`;
+        }
+      } catch {
+        data.music = { linked: true, error: "fetch" };
+      }
+    }
 
     data.fontId = font;
     const png = await renderPng(renderSVG(data, { page, font }), page === "settings" ? FONTS.map((f) => f.id) : [font]);

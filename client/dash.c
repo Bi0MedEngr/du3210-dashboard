@@ -9,7 +9,9 @@
 //   DASH_TOUCH    "swap", "invx", "invy" (comma list) to fix touch orientation
 //   DASH_SD       SD mount point for firmware updates (default /mnt/extsd)
 //   DASH_RADAR_MS ms per radar frame (default 300); the newest frame holds 2 s
-// Settings chosen on the Settings page (font) are kept in /etc/dash/settings.
+//   DASH_KEY      dashboard key, sent with Worker requests (needed for the Claude and Music data)
+// Settings chosen on the Settings page (font) are kept in /etc/dash/settings, with a copy
+// on the SD card (dash/settings) that is restored after a firmware update clears /etc.
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
@@ -262,6 +264,8 @@ static int parse_url(const char *u) {
   return 0;
 }
 
+static char key_q[80];  // "&key=..." from DASH_KEY, or empty
+
 // GET path; returns body (malloc'd) and its length, or NULL.
 static uint8_t *http_get(const char *path, size_t *outlen) {
   struct addrinfo hints = {.ai_family = AF_INET, .ai_socktype = SOCK_STREAM}, *ai = NULL;
@@ -278,10 +282,13 @@ static uint8_t *http_get(const char *path, size_t *outlen) {
     return NULL;
   }
   freeaddrinfo(ai);
-  char req[512];
+  char req[1024];
+  // The key goes on Worker pages and actions, not on the radar frames (shared edge cache).
+  int keyed = *key_q && strncmp(path, "/radar/", 7);
   int n = snprintf(req, sizeof req,
-                   "GET %s HTTP/1.0\r\nHost: %s\r\nUser-Agent: du3210-dash/1\r\nAccept: */*\r\nConnection: close\r\n\r\n",
-                   path, host);
+                   "GET %s%s%s HTTP/1.0\r\nHost: %s\r\nUser-Agent: du3210-dash/1\r\nAccept: */*\r\nConnection: close\r\n\r\n",
+                   path, keyed ? (strchr(path, '?') ? "" : "?") : "", keyed ? (strchr(path, '?') ? key_q : key_q + 1) : "", host);
+  if (n >= (int)sizeof req) return logf_("path too long"), close(s), NULL;
   if (write(s, req, n) != n) return logf_("send failed"), close(s), NULL;
   size_t cap = 256 << 10, len = 0;
   uint8_t *buf = malloc(cap);
@@ -330,23 +337,33 @@ typedef struct { int x, y, w, h; char page[40], only[24]; } tap_t;  // only: act
 static tap_t taps[MAXT];
 static int ntaps;
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;  // guards taps and the fetch state below
+static struct { char page[24]; int s; } refresh_hint[8];  // per-page refresh, from the layout
+static int nhints;
 
 static void load_layout(void) {
   size_t n;
-  char *b = (char *)http_get("/layout.txt?v=2", &n);
+  char *b = (char *)http_get("/layout.txt?v=3", &n);
   if (!b) return;
   b = realloc(b, n + 1);
   b[n] = 0;
   tap_t t[MAXT];
-  int k = 0;
+  struct { char page[24]; int s; } hint[8];
+  int k = 0, nh = 0;
   char *save = NULL;
-  for (char *line = strtok_r(b, "\n", &save); line && k < MAXT; line = strtok_r(NULL, "\n", &save))
+  for (char *line = strtok_r(b, "\n", &save); line && k < MAXT; line = strtok_r(NULL, "\n", &save)) {
+    if (line[0] == '!') {  // "! refresh PAGE SECONDS"
+      if (nh < 8 && sscanf(line, "! refresh %23s %d", hint[nh].page, &hint[nh].s) == 2 && hint[nh].s >= 2) nh++;
+      continue;
+    }
     if (t[k].only[0] = 0, sscanf(line, "%d %d %d %d %39s %23s", &t[k].x, &t[k].y, &t[k].w, &t[k].h, t[k].page, t[k].only) >= 5) k++;
+  }
   free(b);
   if (!k) return;
   pthread_mutex_lock(&mu);
   memcpy(taps, t, sizeof t[0] * k);
   ntaps = k;
+  memcpy(refresh_hint, hint, sizeof hint[0] * nh);
+  nhints = nh;
   pthread_mutex_unlock(&mu);
   logf_("layout: %d tap regions", k);
 }
@@ -543,9 +560,12 @@ static int setting_ok(const char *kv) {
   return eq && eq > kv && strlen(kv) < 40 && strspn(kv, "abcdefghijklmnopqrstuvwxyz0123456789_-=") == strlen(kv);
 }
 
+static char settings_sd[96];  // "<sd>/dash/settings"
+
 static void settings_load(void) {
   settings_q[0] = 0;
   FILE *f = fopen(SETTINGS_FILE, "r");
+  if (!f && *settings_sd && (f = fopen(settings_sd, "r"))) logf_("settings: restored from the SD card");
   if (!f) return;
   char line[64];
   while (fgets(line, sizeof line, f)) {
@@ -586,6 +606,20 @@ static int settings_set(const char *kv) {
     }
     fclose(f);
     rename(SETTINGS_FILE ".tmp", SETTINGS_FILE);
+    char dir[96];
+    snprintf(dir, sizeof dir, "%.*s", (int)(strrchr(settings_sd, '/') ? strrchr(settings_sd, '/') - settings_sd : 0), settings_sd);
+    struct stat st;
+    if (*dir && stat(dir, &st) == 0) {  // SD copy, only if the card's dash/ folder exists
+      FILE *g = fopen(settings_sd, "w");
+      if (g) {
+        for (char *p = settings_q; *p == '&';) {
+          char *e = strchr(p + 1, '&');
+          fprintf(g, "%.*s\n", e ? (int)(e - p - 1) : (int)strlen(p + 1), p + 1);
+          p = e ? e : p + strlen(p);
+        }
+        fclose(g);
+      }
+    }
     sync();
   }
   logf_("setting %s", kv);
@@ -605,6 +639,13 @@ typedef struct {
 } page_t;
 static page_t pages[MAXT];
 static int npages, kick, refresh_s = 30;
+static char pending_act[24];  // "act:" tap waiting for the fetch thread
+
+static int page_refresh(const char *name) {  // call with mu held
+  for (int i = 0; i < nhints; i++)
+    if (!strcmp(refresh_hint[i].page, name)) return refresh_hint[i].s;
+  return refresh_s;
+}
 static char want[24] = "weather";  // the page on screen
 
 static page_t *page_slot(const char *name) {  // call with mu held
@@ -798,7 +839,8 @@ static void *fetcher(void *arg) {
       snprintf(cur, sizeof cur, "%s", want);
       page_t *p = page_slot(cur);
       int on_radar = !strcmp(cur, "radar");
-      if (kick || (t >= p->retry && (!p->rgb || t - p->at >= refresh_s))) job = 1;
+      if (*pending_act) job = 5;
+      else if (kick || (t >= p->retry && (!p->rgb || t - p->at >= page_refresh(cur)))) job = 1;
       else if (t >= rad.retry && (!rad.n || t - rad.at >= (on_radar ? 120 : 300))) job = 2;
       else if (t >= layout_at) job = 4;
       else if (t >= prefetch_at) {
@@ -815,9 +857,24 @@ static void *fetcher(void *arg) {
         pthread_cond_timedwait(&wake, &mu, &ts);
       }
     }
-    kick = 0;
+    char act[24] = "";
+    if (job == 5) snprintf(act, sizeof act, "%s", pending_act), pending_act[0] = 0;
+    else kick = 0;
     pthread_mutex_unlock(&mu);
 
+    if (job == 5) {  // e.g. Spotify play/pause: send it, then refresh the page it came from
+      char path[64];
+      snprintf(path, sizeof path, "/spotify/act?do=%s", act);
+      size_t n;
+      uint8_t *r = http_get(path, &n);
+      logf_("act %s: %s", act, r ? "ok" : "failed");
+      free(r);
+      usleep(400 * 1000);  // let the player state settle
+      pthread_mutex_lock(&mu);
+      kick = 1;
+      pthread_mutex_unlock(&mu);
+      continue;
+    }
     if (job == 1) {
       // The Worker sometimes runs out of CPU time (Cloudflare 1102 -> HTTP 503); retry a
       // few times, unless the page changes meanwhile.
@@ -879,6 +936,10 @@ int main(int argc, char **argv) {
   touch_open();
   fill(0, 0, LW, LH, 11, 17, 32);
   present();
+  const char *key = getenv("DASH_KEY");
+  if (key && *key && strspn(key, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_") == strlen(key) && strlen(key) < 64)
+    snprintf(key_q, sizeof key_q, "&key=%s", key);
+  snprintf(settings_sd, sizeof settings_sd, "%s/dash/settings", sd);
   settings_load();
   load_layout();
   pthread_t th;
@@ -928,6 +989,11 @@ int main(int argc, char **argv) {
           kick = 1;
           pthread_cond_signal(&wake);
         }
+        pthread_mutex_unlock(&mu);
+      } else if (!strncmp(pg, "act:", 4)) {
+        pthread_mutex_lock(&mu);
+        if (strspn(pg + 4, "abcdefghijklmnopqrstuvwxyz") == strlen(pg + 4)) snprintf(pending_act, sizeof pending_act, "%s", pg + 4);
+        pthread_cond_signal(&wake);
         pthread_mutex_unlock(&mu);
       } else if (*pg && strncmp(pg, "set:", 4) && strcmp(pg, page)) {
         snprintf(page, sizeof page, "%s", pg);
