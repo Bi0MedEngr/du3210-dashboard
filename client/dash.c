@@ -1015,6 +1015,56 @@ static void launch_send(void) {
   pthread_mutex_unlock(&mu);
 }
 
+// ---- rearranging: long-press a tile to lift it, drag, drop. The device reorders the page and its
+// tap targets at once (all cells are the same size), then tells the Mac (/move?id=&to=), which
+// rewrites its button file and re-registers; the layout is reloaded shortly after.
+static char pending_move[80];
+static double layout_due;  // reload the layout at this time (0 = on the normal schedule)
+
+static int launch_cells(int *k, int max) {  // tap indices of the launch tiles, in order (mu held)
+  int n = 0;
+  for (int i = 0; i < ntaps && n < max; i++)
+    if (!strncmp(taps[i].page, "launch:", 7)) k[n++] = i;
+  return n;
+}
+
+static void launch_move_send(void) {
+  char path[sizeof pending_move], h[48], pt[8];
+  pthread_mutex_lock(&mu);
+  snprintf(path, sizeof path, "%s", pending_move), pending_move[0] = 0;
+  snprintf(h, sizeof h, "%s", launch_host), snprintf(pt, sizeof pt, "%s", launch_port);
+  pthread_mutex_unlock(&mu);
+  size_t n;
+  uint8_t *r = *h ? http_get_at(h, pt, path, &n, 8) : NULL;
+  logf_("%s: %s", path, r ? "saved" : "failed");
+  free(r);
+  pthread_mutex_lock(&mu);
+  layout_due = now_s() + (r ? 6 : 1);  // the Mac re-registers within ~2 s; failed: put the old order back
+  pthread_mutex_unlock(&mu);
+}
+
+// Move tile `from` to position `to` on the page p and in the tap targets (mu held).
+static void launch_reorder(page_t *p, int from, int to) {
+  int k[MAXT], n = launch_cells(k, MAXT), order[MAXT];
+  if (from < 0 || from >= n || to < 0 || to >= n || from == to || !p->rgb) return;
+  for (int i = 0, j = 0; i < n; i++) if (i != from) order[j++] = i;  // order without `from`...
+  memmove(order + to + 1, order + to, sizeof order[0] * (n - 1 - to));
+  order[to] = from;                                                    // ...then at `to`
+  uint8_t *old = malloc((size_t)p->w * p->h * 3);
+  char names[MAXT][40];
+  if (!old) return;
+  memcpy(old, p->rgb, (size_t)p->w * p->h * 3);
+  for (int i = 0; i < n; i++) snprintf(names[i], sizeof names[i], "%s", taps[k[i]].page);
+  for (int i = 0; i < n; i++) {
+    const tap_t *d = &taps[k[i]], *sc = &taps[k[order[i]]];
+    for (int y = 0; y < d->h && d->y + y < p->h && sc->y + y < p->h; y++)
+      memcpy(p->rgb + ((size_t)(d->y + y) * p->w + d->x) * 3, old + ((size_t)(sc->y + y) * p->w + sc->x) * 3, (size_t)d->w * 3);
+  }
+  for (int i = 0; i < n; i++) snprintf(taps[k[i]].page, sizeof taps[k[i]].page, "%s", names[order[i]]);
+  free(old);
+  p->gen++;
+}
+
 // Switch the Music list (0 tracks, 1 playlists): blank it now, refetch the page (its card header
 // says which list) and the list. Call with mu held.
 static void list_switch(int mode) {
@@ -1187,12 +1237,13 @@ static void *fetcher(void *arg) {
       int on_radar = !strcmp(cur, "radar");
       if (*pending_act) job = 5;
       else if (*pending_launch) job = 9;
+      else if (*pending_move) job = 10;
       else if (kick || (t >= p->retry && (!p->rgb || t - p->at >= page_refresh(cur)))) job = 1;
       else if (!strcmp(cur, "music") && (tile = list_missing_tile()) >= 0) job = 6;
       else if (!strcmp(cur, "music") && *lst.digits_path && !lst.digits && t >= lst.np_due) job = 7;
       else if (!strcmp(cur, "music") && p->rgb && t >= lst.np_due) job = 8;
       else if (t >= rad.retry && (!rad.n || t - rad.at >= (on_radar ? 120 : 300))) job = 2;
-      else if (t >= layout_at) job = 4;
+      else if (t >= layout_at || (layout_due && t >= layout_due)) job = 4;
       else if (t >= prefetch_at) {
         for (int i = 0; i < ntaps && !*other; i++) {
           if (strchr(taps[i].page, ':')) continue;  // an action (set:, act:, launch:...), not a page
@@ -1210,7 +1261,7 @@ static void *fetcher(void *arg) {
     }
     char act[sizeof pending_act] = "";
     if (job == 5) snprintf(act, sizeof act, "%s", pending_act), pending_act[0] = 0;
-    else if (job != 9) kick = 0;
+    else if (job != 9 && job != 10) kick = 0;
     pthread_mutex_unlock(&mu);
 
     if (job == 5) {  // e.g. Spotify play/pause: send it, then refresh the page it came from
@@ -1270,6 +1321,9 @@ static void *fetcher(void *arg) {
     } else if (job == 9) {
       launch_send();
       continue;
+    } else if (job == 10) {
+      launch_move_send();
+      continue;
     } else if (job == 7) {
       digits_fetch();
     } else if (job == 8) {  // poll the player (cheap) instead of redrawing the page
@@ -1279,6 +1333,10 @@ static void *fetcher(void *arg) {
       list_fetch(0);
     } else {
       layout_at = now_s() + (ntaps ? 600 : 30);
+      pthread_mutex_lock(&mu);
+      if (layout_due) page_slot("launch")->at = 0;  // after a move: the page in the saved order, too
+      layout_due = 0;
+      pthread_mutex_unlock(&mu);
       load_layout();
     }
   }
@@ -1345,6 +1403,8 @@ int main(int argc, char **argv) {
   unsigned shown_gen = 0, shown_rgen = 0, shown_lgen = 0, shown_npgen = 0;
   int shown_np = -1;  // progress shown: seconds * 4096 + bar pixels
   int shown_lp = 0;   // launch tile flash state on screen
+  // Launch tile drag: armed on touch-down over a tile; lifted after a 0.5 s hold.
+  struct { int armed, lifted, from, sx, sy, fx, fy, gx, gy, gw, gh; double t0; uint8_t *cell; } dg = {0};
   int shown_bad = -1, rcur = 0, need = 1;
   double rnext = 0;
   // Playlist scrolling (main thread): position, fling speed, finger state.
@@ -1394,7 +1454,7 @@ int main(int argc, char **argv) {
     } else {
       ls.frame_t = 0;
     }
-    int moving = ls.dragging || ls.vel || ls.anim || scrub.active;
+    int moving = ls.dragging || ls.vel || ls.anim || scrub.active || dg.lifted;
     if (p->rgb && (need || (p->gen != shown_gen && !moving) || bad != shown_bad || (on_radar && rad.gen != shown_rgen))) {
       blit_rgb(p->rgb, p->w > LW ? LW : p->w, p->h > LH ? LH : p->h);
       if (on_radar && rad.n) {
@@ -1431,11 +1491,41 @@ int main(int argc, char **argv) {
       }
       if (dirty) present();
     }
+    if (on_launch && dg.armed && !dg.lifted && ts.down && t - dg.t0 >= 0.5 && p->rgb) {  // lift the tile
+      int k[MAXT], n = launch_cells(k, MAXT);
+      if (dg.from < n) {
+        const tap_t *c = &taps[k[dg.from]];
+        dg.gw = c->w, dg.gh = c->h, dg.gx = dg.gy = -1;
+        dg.cell = malloc((size_t)c->w * c->h * 3);
+        for (int y = 0; dg.cell && y < c->h; y++) memcpy(dg.cell + (size_t)y * c->w * 3, p->rgb + ((size_t)(c->y + y) * p->w + c->x) * 3, (size_t)c->w * 3);
+        if (dg.cell) dg.lifted = 1, logf_("lift %s", c->page);
+      }
+    }
+    if (on_launch && dg.lifted && p->rgb) {  // the lifted tile follows the finger; its own cell dims
+      int nx = dg.fx - dg.gw / 2, ny = dg.fy - dg.gh / 2 - 12;
+      if (nx < 0) nx = 0;
+      if (ny < 0) ny = 0;
+      if (nx > LW - dg.gw) nx = LW - dg.gw;
+      if (ny > LH - dg.gh) ny = LH - dg.gh;
+      if (nx != dg.gx || ny != dg.gy) {
+        static const uint8_t bg[3] = {11, 17, 32};
+        int k[MAXT], n = launch_cells(k, MAXT);
+        if (dg.gx >= 0) restore(p, dg.gx, dg.gy, dg.gw, dg.gh);
+        if (dg.from < n) tint(p, taps[k[dg.from]].x, taps[k[dg.from]].y, taps[k[dg.from]].w, taps[k[dg.from]].h, 0, bg, 170);
+        for (int y = 0; y < dg.gh; y++)
+          for (int x = 0; x < dg.gw; x++) {
+            const uint8_t *c = dg.cell + ((size_t)y * dg.gw + x) * 3;
+            plot(nx + x, ny + y, pack(c[0], c[1], c[2]));
+          }
+        dg.gx = nx, dg.gy = ny;
+        present();
+      }
+    }
     int lx = lst.x, ly = lst.y, lw = lst.w, lh = lst.h, in_list = on_music && lst.n > 0;
     pthread_mutex_unlock(&mu);
 
     sd_check(sd);
-    int wait_ms = moving ? 16 : (on_music && lst.np_playing) || (on_launch && lp.state) ? 100 : 1000;
+    int wait_ms = moving ? 16 : (on_music && lst.np_playing) || (on_launch && (lp.state || dg.armed)) ? 50 : 1000;
     if (on_radar && rad.n) {
       int r = (int)((rnext - now_s()) * 1000);
       wait_ms = r < 0 ? 0 : r < wait_ms ? r : wait_ms;
@@ -1463,6 +1553,41 @@ int main(int argc, char **argv) {
           logf_("seek %d:%02d", scrub.pos / 60000, scrub.pos / 1000 % 60);
         }
         ev = 0;
+      }
+      if (on_launch && (ev & TOUCH_DOWN)) {  // maybe a long-press on a tile
+        pthread_mutex_lock(&mu);
+        int k[MAXT], n = launch_cells(k, MAXT);
+        dg.armed = 0;
+        for (int i = 0; i < n; i++)
+          if (x >= taps[k[i]].x && x < taps[k[i]].x + taps[k[i]].w && y >= taps[k[i]].y && y < taps[k[i]].y + taps[k[i]].h)
+            dg.armed = 1, dg.lifted = 0, dg.from = i, dg.sx = x, dg.sy = y, dg.fx = x, dg.fy = y, dg.t0 = tn;
+        pthread_mutex_unlock(&mu);
+      }
+      if (dg.armed && (ev & TOUCH_MOVE)) {
+        dg.fx = x, dg.fy = y;
+        if (!dg.lifted && (abs(x - dg.sx) > 14 || abs(y - dg.sy) > 14)) dg.armed = 0;  // moved before the hold: not a lift
+      }
+      if (dg.armed && (ev & TOUCH_UP)) {
+        if (dg.lifted) {  // drop: the cell under the finger, or the last tile past the end
+          pthread_mutex_lock(&mu);
+          int k[MAXT], n = launch_cells(k, MAXT), to = n - 1;
+          for (int i = 0; i < n; i++)
+            if (x >= taps[k[i]].x && x < taps[k[i]].x + taps[k[i]].w && y >= taps[k[i]].y && y < taps[k[i]].y + taps[k[i]].h) to = i;
+          page_t *lpg = page_slot("launch");
+          if (to != dg.from && dg.from < n) {
+            snprintf(pending_move, sizeof pending_move, "/move?id=%s&to=%d", taps[k[dg.from]].page + 7, to);
+            launch_reorder(lpg, dg.from, to);
+            lpg->at = now_s();  // this copy is current; no refetch of the old order before the Mac saves
+            pthread_cond_signal(&wake);
+            logf_("drop at %d", to);
+          } else {
+            lpg->gen++;  // put it back: redraw the page
+          }
+          pthread_mutex_unlock(&mu);
+          ev &= ~TOUCH_UP;  // not a tap
+        }
+        free(dg.cell), dg.cell = NULL;
+        dg.armed = dg.lifted = 0;
       }
       if (ev & TOUCH_DOWN) {
         // armed 1: may become a drag or a tap on a row; 2: this touch stopped a fling (no tap)

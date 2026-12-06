@@ -112,6 +112,28 @@ def run(b):
     return p.returncode == 0
 
 
+def move_button(bid, to):
+    """Move button bid to index to in the config file (the shared one, through its symlink)."""
+    if not ID_RE.match(bid) or not to.isdigit():
+        return 400, "bad move"
+    path = os.path.realpath(CONFIG)
+    with ST.lock:
+        with open(path) as f:
+            cfg = json.load(f)
+        ids = [b.get("id") for b in cfg.get("buttons", [])]
+        if bid not in ids:
+            return 404, "no such button"
+        b = cfg["buttons"].pop(ids.index(bid))
+        cfg["buttons"].insert(min(int(to), len(cfg["buttons"])), b)
+        tmp = path + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(cfg, f, indent=2, ensure_ascii=False)
+            f.write("\n")
+        os.replace(tmp, path)
+    log(f"moved {bid} to {to}")
+    return 200, "ok"  # the register loop sees the new file within 2 s and re-registers
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
@@ -134,6 +156,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(401, "unauthorized")
         if u.path == "/ping":
             return self.reply(200, "ok")
+        if u.path == "/move":  # rearranging on the mirror: put button ID at position TO
+            return self.reply(*move_button(q.get("id", [""])[0], q.get("to", [""])[0]))
         if u.path != "/run":
             return self.reply(404, "not found")
         bid = q.get("id", [""])[0]
