@@ -128,7 +128,12 @@ function pageHourly(d, a) {
   const colW = (a.w - pad * 2 - gap * (n - 1)) / n;
   const botBase = 470, barMax = 190;
   const temps = d.hours.slice(0, n).map((h) => h.temp);
-  const tmin = Math.min(...temps), tmax = Math.max(...temps), span = Math.max(1, tmax - tmin);
+  // Bars span the day's low..high (widened to cover every shown hour), at least 10°,
+  // so a degree or two of drift reads as small.
+  let tmin = Math.min(d.current.lo, ...temps), tmax = Math.max(d.current.hi, ...temps);
+  const widen = Math.max(0, 10 - (tmax - tmin)) / 2;
+  tmin -= widen; tmax += widen;
+  const span = tmax - tmin;
   const cols = d.hours.slice(0, n).map((h, i) => {
     const x = a.x + pad + i * (colW + gap), cx = x + colW / 2;
     const ic = wxIcon(h.code, h.night);
