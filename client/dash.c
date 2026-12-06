@@ -918,8 +918,12 @@ static void digits_fetch(void) {
   pthread_mutex_unlock(&mu);
 }
 
+// Scrubbing: a finger on the progress bar moves the bar and clock; letting go seeks there.
+static struct { int active, pos; } scrub;  // main thread (read under mu by np_pos)
+
 // Where the player is now, in ms (call with mu held).
 static int np_pos(double t) {
+  if (scrub.active) return scrub.pos;
   double p = lst.np_prog + (lst.np_playing ? (t - lst.np_at) * 1000 : 0);
   return p < 0 ? 0 : p > lst.np_dur ? lst.np_dur : (int)p;
 }
@@ -1249,7 +1253,11 @@ static void *fetcher(void *arg) {
     } else if (job == 2) {
       radar_fetch();
     } else if (job == 3) {
-      prefetch_at = now_s() + 8;
+      int stale = 0;  // pages emptied by a setting change (font): refill them back to back
+      pthread_mutex_lock(&mu);
+      for (int i = 0; i < npages; i++) stale |= pages[i].rgb && pages[i].at == 0;
+      pthread_mutex_unlock(&mu);
+      prefetch_at = now_s() + (stale ? 0.2 : 8);
       if (fetch_page(other)) {
         pthread_mutex_lock(&mu);
         page_slot(other)->retry = now_s() + 30;
@@ -1386,7 +1394,7 @@ int main(int argc, char **argv) {
     } else {
       ls.frame_t = 0;
     }
-    int moving = ls.dragging || ls.vel || ls.anim;
+    int moving = ls.dragging || ls.vel || ls.anim || scrub.active;
     if (p->rgb && (need || (p->gen != shown_gen && !moving) || bad != shown_bad || (on_radar && rad.gen != shown_rgen))) {
       blit_rgb(p->rgb, p->w > LW ? LW : p->w, p->h > LH ? LH : p->h);
       if (on_radar && rad.n) {
@@ -1437,6 +1445,25 @@ int main(int argc, char **argv) {
       int x = 0, y = 0, ev = touch_events(&x, &y);
       double tn = now_s();
       int inside = in_list && x >= lx && x < lx + lw && y >= ly && y < ly + lh;
+      pthread_mutex_lock(&mu);
+      int bx = lst.bx, bw = lst.bw, by = lst.by, bh = lst.bh, dur = lst.np_dur;
+      pthread_mutex_unlock(&mu);
+      int on_bar = on_music && bw > 0 && dur > 0 && x >= bx - 16 && x < bx + bw + 16 && y >= by - 26 && y < by + bh + 26;
+      int bar_ms = bw > 0 ? (int)((long long)dur * (x < bx ? 0 : x > bx + bw ? bw : x - bx) / bw) : 0;
+      if ((ev & TOUCH_DOWN) && on_bar) scrub.active = 1, scrub.pos = bar_ms, inside = 0;
+      if (scrub.active) {  // the bar owns this touch until it lifts
+        if (ev & TOUCH_MOVE) scrub.pos = bar_ms;
+        if (ev & TOUCH_UP) {
+          pthread_mutex_lock(&mu);
+          snprintf(pending_act, sizeof pending_act, "/spotify/act?do=seek&ms=%d", scrub.pos);
+          lst.np_prog = scrub.pos, lst.np_at = tn, lst.npgen++;  // stay there; the poll confirms
+          scrub.active = 0;
+          pthread_cond_signal(&wake);
+          pthread_mutex_unlock(&mu);
+          logf_("seek %d:%02d", scrub.pos / 60000, scrub.pos / 1000 % 60);
+        }
+        ev = 0;
+      }
       if (ev & TOUCH_DOWN) {
         // armed 1: may become a drag or a tap on a row; 2: this touch stopped a fling (no tap)
         ls.armed = inside ? (ls.vel || ls.anim ? 2 : 1) : 0;
@@ -1477,6 +1504,13 @@ int main(int argc, char **argv) {
           char pg[40] = "";
           if (tap_page_locked(x, y, page, pg, sizeof pg) && !strncmp(pg, "set:", 4)) {
             pthread_mutex_lock(&mu);
+            if (!strncmp(pg + 4, "font=", 5)) {  // tint the tapped card now; the page in the new font follows
+              static const uint8_t blue[3] = {74, 168, 255};
+              page_t *cp = page_slot(page);
+              for (int i = 0; i < ntaps; i++)
+                if (cp->rgb && !strcmp(taps[i].page, pg) && x >= taps[i].x && x < taps[i].x + taps[i].w && y >= taps[i].y && y < taps[i].y + taps[i].h)
+                  tint(cp, taps[i].x, taps[i].y, taps[i].w, taps[i].h, 18, blue, 110), present();
+            }
             if (!strncmp(pg + 4, "bright=", 7)) {  // brightness: now, and redraw what's on screen
               if (settings_set(pg + 4)) backlight(), kick = 1, need = 1, pthread_cond_signal(&wake);
             } else if (settings_set(pg + 4)) {  // every stored page and the radar labels are now stale

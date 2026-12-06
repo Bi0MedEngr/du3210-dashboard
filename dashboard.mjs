@@ -119,7 +119,9 @@ function pageWeather(d, a) {
   const [label] = wmo(d.current.code);
   const ic = wxIcon(d.current.code, d.current.night);
   const x0 = a.x + 44;
-  const divX = a.x + 560;
+  const divX = a.x + 590;
+  // Four-digit times (10:00-12:59) get a smaller clock so "PM" clears the divider in every font.
+  const clockFs = d.time.hhmm.length >= 5 ? 140 : 168;
   const n = d.days.length, gap = 16, pad = 44;
   const colW = (a.w - pad * 2 - gap * (n - 1)) / n;
   const stripY = 452, stripH = 116;
@@ -133,7 +135,7 @@ function pageWeather(d, a) {
   }).join("");
   const pstrip = precipStrip(d.hours, x0, 312, divX - 24 - x0, { title: "RAIN CHANCE · NEXT 12H", maxH: 50, n: 12, labelEvery: 3 });
   return `
-    <text x="${x0}" y="${236}" font-size="168" font-weight="800" fill="${C.ink}" letter-spacing="-4">${esc(d.time.hhmm)}<tspan font-size="60" fill="${C.sub}" dx="12">${esc(d.time.ampm)}</tspan></text>
+    <text x="${x0}" y="${236}" font-size="${clockFs}" font-weight="800" fill="${C.ink}" letter-spacing="-4">${esc(d.time.hhmm)}<tspan font-size="${Math.round(clockFs * 0.36)}" fill="${C.sub}" dx="12">${esc(d.time.ampm)}</tspan></text>
     <text x="${x0 + 6}" y="${292}" font-size="36" font-weight="600" fill="${C.sub}">${esc(d.time.dateLine)}</text>
     ${pstrip}
     <line x1="${divX}" y1="110" x2="${divX}" y2="392" stroke="${C.cardEdge}" stroke-width="2"/>
@@ -141,7 +143,7 @@ function pageWeather(d, a) {
     <text x="${divX + 200}" y="268" font-size="160" font-weight="800" fill="${C.ink}">${d.current.temp}<tspan font-size="74" dy="-66" fill="${C.sub}">°</tspan></text>
     <text x="${divX + 40}" y="322" font-size="38" font-weight="600" fill="${C.ink}">${esc(label)}</text>
     ${[["Feels", `${d.current.feels}°`], ["Humidity", `${d.current.hum}%`], ["Wind", `${d.current.wind} mph`], ["Hi / Lo", `${d.current.hi}° / ${d.current.lo}°`]]
-      .map(([k, v], i) => { const x = divX + 40 + i * 190; return `<text x="${x}" y="372" font-size="21" fill="${C.faint}">${esc(k)}</text><text x="${x}" y="406" font-size="32" font-weight="700" fill="${C.ink}">${esc(v)}</text>`; }).join("")}
+      .map(([k, v], i) => { const x = divX + 40 + i * 176; return `<text x="${x}" y="372" font-size="21" fill="${C.faint}">${esc(k)}</text><text x="${x}" y="406" font-size="32" font-weight="700" fill="${C.ink}">${esc(v)}</text>`; }).join("")}
     ${strip}`;
 }
 
@@ -232,7 +234,7 @@ MUSIC.barX = MUSIC.artX, MUSIC.barW = LIST.x - 40 - MUSIC.artX;
 // Control buttons: [action, cx, cy, r]; tap rows in tapTargets(3).
 export function musicButtons() {
   const cx = MUSIC.colX + MUSIC.colW / 2, cy = 352;
-  return [["prev", cx - 140, cy, 44], ["toggle", cx, cy, 60], ["next", cx + 140, cy, 44]];
+  return [["shuffle", cx - 218, cy, 30], ["prev", cx - 128, cy, 44], ["toggle", cx, cy, 60], ["next", cx + 128, cy, 44], ["repeat", cx + 218, cy, 30]];
 }
 const fit = (text, size, width) => {  // rough truncation; no text metrics in SVG
   const max = Math.max(4, Math.floor(width / (size * 0.52)));
@@ -240,7 +242,22 @@ const fit = (text, size, width) => {  // rough truncation; no text metrics in SV
 };
 const mmss = (ms) => `${Math.floor(ms / 60000)}:${String(Math.floor(ms / 1000) % 60).padStart(2, "0")}`;
 
-function musicButton(act, cx, cy, r, playing) {
+// Shuffle and repeat: line glyphs, accent-colored when on (repeat "track" adds a 1).
+function modeButton(act, cx, cy, r, m) {
+  const on = act === "shuffle" ? !!m.shuffle : m.repeat && m.repeat !== "off", col = on ? C.accent : C.sub;
+  const g = act === "shuffle"
+    ? `<path d="M${cx - 15} ${cy - 9} h6 c8 0 12 18 20 18 h5"/><path d="M${cx - 15} ${cy + 9} h6 c8 0 12 -18 20 -18 h5"/>
+       <path d="M${cx + 12} ${cy - 13} l5 4 l-5 4"/><path d="M${cx + 12} ${cy + 5} l5 4 l-5 4"/>`
+    : `<path d="M${cx - 12} ${cy + 3} v-5 a6 6 0 0 1 6 -6 h18"/><path d="M${cx + 8} ${cy - 12} l4 4 l-4 4"/>
+       <path d="M${cx + 12} ${cy - 3} v5 a6 6 0 0 1 -6 6 h-18"/><path d="M${cx - 8} ${cy + 12} l-4 -4 l4 -4"/>`;
+  return `<circle cx="${cx}" cy="${cy}" r="${r}" fill="${on ? C.accentDim : C.card}" stroke="${on ? C.accent : C.cardEdge}" stroke-width="2"/>
+    <g fill="none" stroke="${col}" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">${g}</g>
+    ${act === "repeat" && m.repeat === "track" ? `<circle cx="${cx + 13}" cy="${cy - 13}" r="8" fill="${C.accent}"/><text x="${cx + 13}" y="${cy - 8.5}" text-anchor="middle" font-size="12" font-weight="800" fill="${C.bg0}">1</text>` : ""}`;
+}
+
+function musicButton(act, cx, cy, r, m) {
+  if (act === "shuffle" || act === "repeat") return modeButton(act, cx, cy, r, m);
+  const playing = m.playing;
   const glyph = act === "toggle"
     ? (playing ? `<rect x="${cx - 18}" y="${cy - 24}" width="12" height="48" rx="3"/><rect x="${cx + 6}" y="${cy - 24}" width="12" height="48" rx="3"/>`
                : `<path d="M${cx - 14} ${cy - 26} L${cx + 26} ${cy} L${cx - 14} ${cy + 26} Z"/>`)
@@ -327,7 +344,7 @@ function pageMusic(d) {
   if (!m || m.setup) return message("Spotify isn't set up", "Add the Spotify app secrets to the Worker.");
   if (!m.linked) return message("Spotify isn't linked", "Open /spotify/login on the dashboard's URL.");
   if (m.error) return message("Spotify didn't answer", `Error ${m.error}; trying again shortly.`);
-  const buttons = musicButtons().map(([act, cx, cy, r]) => musicButton(act, cx, cy, r, m.playing)).join("");
+  const buttons = musicButtons().map(([act, cx, cy, r]) => musicButton(act, cx, cy, r, m)).join("");
   if (m.idle) return message("Nothing playing", "Start something on any Spotify device.") + buttons;
   const p = m.duration ? Math.min(1, m.progress / m.duration) : 0, by = NP.bar.y, live = !d.clientProgress;
   return `
@@ -387,6 +404,11 @@ const shade = (hex, f) => "#" + [1, 3, 5].map((i) => Math.round(Math.max(0, Math
 function launchIcon(b, x, y, s, dim) {
   if (b.logoHref) {  // a real logo: macOS icons carry their own shape and margin; web icons get one
     const id = `lc${b.id.replace(/[^a-z0-9]/gi, "")}`;
+    if (b.logoKind === "pad") {  // a transparent logo, inset on a white rounded square
+      const p = s * 0.16;
+      return `<g opacity="${dim ? 0.4 : 1}">${rrect(x, y, s, s, s * 0.225, `fill="#ffffff"`)}
+        <image x="${x + p}" y="${y + p}" width="${s - 2 * p}" height="${s - 2 * p}" preserveAspectRatio="xMidYMid meet" href="${b.logoHref}"/></g>`;
+    }
     if (b.logoKind !== "web") {  // a macOS app icon's shape fills ~80% of its canvas; folders and files more
       const k = s * (b.logoKind === "file" ? 1.1 : 1.24), o = (k - s) / 2;
       return `<image x="${x - o}" y="${y - o}" width="${k}" height="${k}" href="${b.logoHref}" opacity="${dim ? 0.4 : 1}"/>`;
@@ -413,7 +435,7 @@ function pageLaunch(d) {
   return launchTiles(lp.buttons.length).map((t, i) => {
     const b = lp.buttons[i], ix = t.x + (t.w - L.icon) / 2, iy = t.y + 6;
     return `${launchIcon(b, ix, iy, L.icon, off)}
-      <text x="${t.x + t.w / 2}" y="${iy + L.icon + 24}" text-anchor="middle" font-size="16" font-weight="600" fill="${off ? C.faint : C.ink}">${esc(fit(b.label || b.id, 16, t.w - 8))}</text>`;
+      <text x="${t.x + t.w / 2}" y="${iy + L.icon + 24}" text-anchor="middle" font-size="16" font-weight="600" fill="${off ? C.faint : C.ink}">${esc(fit(b.label || b.id, 16, t.w + 6))}</text>`;
   }).join("");
 }
 
@@ -556,7 +578,7 @@ export function tapTargets(v = 1) {
   PAGES.forEach((p, i) => rows.push([0, top + i * slotH, RAIL_W, i === PAGES.length - 1 ? H - (top + i * slotH) : slotH, p.id]));
   if (v >= 3) {  // per-page refresh hints and Music controls ("act:" targets)
     rows.push(["!", "refresh", "music", v >= 4 ? 30 : 5]);  // v4 polls /music/list.txt instead
-    musicButtons().forEach(([act, cx, cy, r]) => rows.push([cx - r - 14, cy - r - 14, 2 * r + 28, 2 * r + 28, `act:${act}`, "music"]));
+    musicButtons().forEach(([act, cx, cy, r]) => rows.push([cx - r - 8, cy - r - 8, 2 * r + 16, 2 * r + 16, `act:${act}`, "music"]));
   }
   if (v >= 2) {
     rows.push([W - 100, 0, 100, 100, "settings"]);

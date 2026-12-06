@@ -101,7 +101,7 @@ async function launchRegister(request, url, env) {
   const buttons = (Array.isArray(j.buttons) ? j.buttons : []).slice(0, LAUNCH_MAX).filter((b) => /^[a-z0-9_-]{1,24}$/.test(b && b.id)).map((b) => ({
     id: b.id, label: String(b.label || b.id).slice(0, 32), icon: LAUNCH_ICON_IDS.includes(b.icon) ? b.icon : "app",
     ...(/^#[0-9a-fA-F]{6}$/.test(b.color || "") ? { color: b.color } : {}),
-    ...(/^[0-9a-f]{12}$/.test(b.logo || "") ? { logo: b.logo, logo_kind: ["web", "file"].includes(b.logo_kind) ? b.logo_kind : "app" } : {}),
+    ...(/^[0-9a-f]{12}$/.test(b.logo || "") ? { logo: b.logo, logo_kind: ["web", "file", "pad"].includes(b.logo_kind) ? b.logo_kind : "app" } : {}),
   }));
   const cfg = { at: Date.now(), name: String(j.name || "Mac").slice(0, 32), ip, port, buttons };
   const old = await env.DASH_KV.get(K_LAUNCH, "json").catch(() => null);
@@ -129,7 +129,7 @@ async function launchLogo(request, url, env) {
   const cfg = await env.DASH_KV.get(K_LAUNCH, "json").catch(() => null);
   const live = new Set(cfg ? cfg.buttons.map((b) => b.id) : []);
   for (const k of Object.keys(logos)) if (!live.has(k)) delete logos[k];  // drop removed buttons
-  logos[id] = { h, kind: ["web", "file"].includes(url.searchParams.get("kind")) ? url.searchParams.get("kind") : "app", png: b64(png) };
+  logos[id] = { h, kind: ["web", "file", "pad"].includes(url.searchParams.get("kind")) ? url.searchParams.get("kind") : "app", png: b64(png) };
   await env.DASH_KV.put(K_LOGOS, JSON.stringify(logos));
   return text("ok");
 }

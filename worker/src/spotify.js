@@ -3,7 +3,7 @@
 //   secrets: SPOTIFY_CLIENT_ID, SPOTIFY_CLIENT_SECRET
 //   /spotify/login     start linking (only while nothing is linked, or with ?key=DASH_KEY)
 //   /spotify/callback  Spotify redirects here; stores the refresh token
-//   /spotify/act?do=toggle|play|pause|next|prev, do=pick&pl=PLAYLIST&i=N (play track N of a playlist),
+//   /spotify/act?do=toggle|play|pause|next|prev|shuffle|repeat, do=seek&ms=N, do=pick&pl=PLAYLIST&i=N (play track N of a playlist),
 //     or do=startpl&v=VERSION&i=N (start row N of the playlists list, see playlistRows)
 const API = "https://api.spotify.com/v1";
 const SCOPES = "user-read-currently-playing user-read-playback-state user-modify-playback-state playlist-read-private playlist-read-collaborative user-read-recently-played";
@@ -90,6 +90,19 @@ export async function spotifyRoute(url, env, keyOk, ctx) {
       const s = await call("GET", "/me/player");
       act = s.status === 200 && (await s.json()).is_playing ? "pause" : "play";
     }
+    if (act === "seek") {  // scrubbing on the device: position in ms
+      const ms = Number(url.searchParams.get("ms"));
+      if (!Number.isInteger(ms) || ms < 0 || ms > 6 * 3600000) return new Response("bad seek\n", { status: 400 });
+      const r = await call("PUT", `/me/player/seek?position_ms=${ms}`);
+      return new Response(`seek ${ms} ${r.status}\n`, { status: r.ok ? 200 : 502 });
+    }
+    if (act === "shuffle" || act === "repeat") {  // flip shuffle; repeat cycles off -> context -> track
+      const g = await call("GET", "/me/player"), s = g.status === 200 ? await g.json() : {};
+      const next = act === "shuffle" ? String(!s.shuffle_state)
+        : ({ off: "context", context: "track", track: "off" })[s.repeat_state || "off"] || "off";
+      const r = await call("PUT", `/me/player/${act}?state=${next}`);
+      return new Response(`${act} ${next} ${r.status}\n`, { status: r.ok ? 200 : 502 });
+    }
     const r = act === "play" ? await call("PUT", "/me/player/play")
       : act === "pause" ? await call("PUT", "/me/player/pause")
       : act === "next" ? await call("POST", "/me/player/next")
@@ -169,7 +182,8 @@ export async function playerState(env) {
 export function npLine(s) {
   const it = s && s.item;
   if (!it) return "np - 0 0 0";
-  const id = (/[A-Za-z0-9]{10,40}$/.exec(it.uri || "") || ["-"])[0];
+  // The shuffle/repeat state rides on the id: the device redraws the page when the id changes.
+  const id = (/[A-Za-z0-9]{10,40}$/.exec(it.uri || "") || ["-"])[0] + `.s${s.shuffle_state ? 1 : 0}${(s.repeat_state || "off")[0]}`;
   return `np ${id} ${s.is_playing ? 1 : 0} ${s.progress_ms || 0} ${it.duration_ms || 0}`;
 }
 
@@ -295,7 +309,7 @@ export async function nowPlaying(env) {
     track: it.name || "", artist: (it.artists || []).map((a) => a.name).join(", ") || (it.show && it.show.name) || "",
     album: (it.album && it.album.name) || "", artUrl: art ? art.url : null,
     progress: s.progress_ms || 0, duration: it.duration_ms || 0,
-    device: s.device ? s.device.name : "", shuffle: !!s.shuffle_state,
+    device: s.device ? s.device.name : "", shuffle: !!s.shuffle_state, repeat: s.repeat_state || "off",
     playlist: contextPlaylist(s) ? (await playlistMeta(tok, contextPlaylist(s)).catch(() => null)) || { none: "private" } : null,
   };
 }

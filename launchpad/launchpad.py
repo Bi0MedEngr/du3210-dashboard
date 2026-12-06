@@ -17,7 +17,7 @@ Types: open (app name, path or URL), shortcut (a Shortcuts name), shell (a /bin/
 command), applescript (source), keys (e.g. "cmd+shift+m"; needs Accessibility permission).
 
 Logos: each button shows a real logo when one can be found ("logo" overrides: an app name,
-a path, a URL, or "none"): an app's or file's own icon from macOS, or a website's
+a path, a page or image URL, or "none"; "logo_pad": true insets a transparent logo on white): an app's or file's own icon from macOS, or a website's
 apple-touch-icon / favicon. They are uploaded to the Worker once (by hash).
 
 Standard library only.
@@ -181,7 +181,8 @@ function run(argv) {
 }"""
 APP_DIRS = ["/Applications", "/System/Applications", "/System/Applications/Utilities", os.path.expanduser("~/Applications"),
             "/Applications/Utilities", "/System/Library/CoreServices", "/System/Library/CoreServices/Applications"]
-UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
+BROWSERS = {"google chrome", "safari", "firefox", "arc", "microsoft edge", "brave browser"}
+UA = "Mozilla/5.0 (Macintosh) du3210-launchpad/1 (personal dashboard icon fetcher)"  # Wikimedia refuses bare browser UAs
 
 
 def find_app(name):
@@ -206,12 +207,17 @@ def logo_source(b):
         if find_app(x):
             return ("file", find_app(x))
     if t in ("shell", "applescript"):
-        m = re.search(r"https?://[^\s'\"]+", v)
-        if m:
-            return ("web", m.group(0))
-        m = re.search(r"""open -a ['"]?([^'"]+?)['"]?(\s|$)""", v) or re.search(r'tell application "([^"]+)"', v)
-        if m and find_app(m.group(1)):
-            return ("file", find_app(m.group(1)))
+        # An app named in the command wins if this Mac has it, unless it is just the browser
+        # that opens a URL ("open -a 'Google Chrome' https://..."): then the site's icon.
+        url = re.search(r"https?://[^\s'\"]+", v)
+        for m in re.finditer(r"""open -a (?:'([^']+)'|"([^"]+)"|(\S+))""" + r'|tell application "([^"]+)"', v):
+            app = next(g for g in m.groups() if g)
+            if app.lower() in BROWSERS and url:
+                continue
+            if find_app(app):
+                return ("file", find_app(app))
+        if url:
+            return ("web", url.group(0))
     if t == "shortcut":
         return ("file", find_app("Shortcuts")) if find_app("Shortcuts") else None
     return None
@@ -244,6 +250,13 @@ def web_icon(url, out):
     host = urllib.parse.urlparse(url).hostname or ""
     pages = [url] + ([f"https://{'.'.join(host.split('.')[-2:])}"] if host.count(".") >= 2 else [])
     touch, icons = [], []  # every page's home-screen icons first (180 px), then favicons
+    try:  # a direct link to an image is used as it is
+        _, ctype, _ = fetch(url, 64)
+        if ctype.startswith("image/"):
+            touch.append(url)
+            pages = []
+    except Exception:
+        pass
     for page in pages:
         try:
             final, ctype, body = fetch(page)
@@ -293,7 +306,7 @@ def update_logos(buttons):
         if not src:
             LOGOS.pop(b["id"], None)
             continue
-        key = hashlib.sha1(repr(src).encode()).hexdigest()[:16]
+        key = hashlib.sha1(repr((src, bool(b.get("logo_pad")))).encode()).hexdigest()[:16]
         if LOGOS.get(b["id"], {}).get("src") == key:
             continue
         out = os.path.join(LOGO_DIR, key + ".png")
@@ -307,7 +320,8 @@ def update_logos(buttons):
                 continue
         with open(out, "rb") as f:
             png = f.read()
-        LOGOS[b["id"]] = {"src": key, "kind": "web" if src[0] == "web" else "app" if src[1].endswith(".app") else "file", "hash": hashlib.sha1(png).hexdigest()[:12], "png": png}
+        kind = "pad" if b.get("logo_pad") else "web" if src[0] == "web" else "app" if src[1].endswith(".app") else "file"
+        LOGOS[b["id"]] = {"src": key, "kind": kind, "hash": hashlib.sha1(png).hexdigest()[:12], "png": png}
         log(f"logo {b['id']}: {src[0]} {src[1]}")
 
 
