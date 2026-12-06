@@ -28,6 +28,21 @@ function hourKey(now, tz) {
   return `${g("year")}-${g("month")}-${g("day")}T${g("hour") === "24" ? "00" : g("hour")}:00`;
 }
 
+function minuteKey(now, tz) {
+  const p = new Intl.DateTimeFormat("en-CA", { timeZone: tz, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false }).formatToParts(now);
+  const g = (t) => p.find((x) => x.type === t).value;
+  return `${g("year")}-${g("month")}-${g("day")}T${g("hour") === "24" ? "00" : g("hour")}:${g("minute")}`;
+}
+
+// Night = before that day's sunrise or at/after its sunset. Open-Meteo's daily
+// sunrise/sunset and hourly times are local ISO strings ("2026-12-05T07:05"), so
+// they compare as strings. Falls back to Open-Meteo's is_day if a day is missing.
+function isNight(iso, dy, fallback) {
+  const i = dy && dy.time && dy.sunrise ? dy.time.indexOf(iso.slice(0, 10)) : -1;
+  if (i < 0) return fallback;
+  return iso < dy.sunrise[i] || iso >= dy.sunset[i];
+}
+
 function hourLabel(iso) {
   const h = parseInt(iso.slice(11, 13), 10);
   const ampm = h < 12 ? "AM" : "PM";
@@ -44,8 +59,8 @@ function hm12(iso) {
 
 export async function getWeather(cfg, fetchImpl = fetch) {
   const u = `https://api.open-meteo.com/v1/forecast?latitude=${cfg.lat}&longitude=${cfg.lon}` +
-    `&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m` +
-    `&hourly=temperature_2m,weather_code,precipitation_probability` +
+    `&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m,is_day` +
+    `&hourly=temperature_2m,weather_code,precipitation_probability,is_day` +
     `&daily=weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset` +
     `&temperature_unit=fahrenheit&wind_speed_unit=mph&timezone=${encodeURIComponent(cfg.tz)}&forecast_days=6`;
   const r = await fetchImpl(u);
@@ -58,6 +73,7 @@ export function buildData(now, wx, cfg) {
   const dow = (iso) => new Intl.DateTimeFormat("en-US", { timeZone: cfg.tz, weekday: "short" }).format(new Date(iso + "T12:00:00"));
   const t = clock(now, cfg.tz);
 
+  const nowNight = isNight(minuteKey(now, cfg.tz), dy, c.is_day === 0);
   let hi = hr && hr.time ? hr.time.findIndex((iso) => iso >= hourKey(now, cfg.tz)) : -1;
   if (hi < 0) hi = 0;
   const hours = hr && hr.time
@@ -66,6 +82,7 @@ export function buildData(now, wx, cfg) {
         temp: Math.round(hr.temperature_2m[hi + i]),
         code: hr.weather_code[hi + i],
         pop: hr.precipitation_probability ? hr.precipitation_probability[hi + i] : 0,
+        night: i === 0 ? nowNight : isNight(iso, dy, hr.is_day ? hr.is_day[hi + i] === 0 : false),
       }))
     : [];
 
@@ -79,7 +96,7 @@ export function buildData(now, wx, cfg) {
   return {
     place: cfg.place, updated: t.updated, time: t,
     current: {
-      temp: Math.round(c.temperature_2m), code: c.weather_code,
+      temp: Math.round(c.temperature_2m), code: c.weather_code, night: nowNight,
       feels: Math.round(c.apparent_temperature), hum: Math.round(c.relative_humidity_2m),
       wind: Math.round(c.wind_speed_10m), hi: Math.round(dy.temperature_2m_max[0]), lo: Math.round(dy.temperature_2m_min[0]),
     },

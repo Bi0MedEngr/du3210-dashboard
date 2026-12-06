@@ -23,6 +23,12 @@ export function wmo(code) {
   return m[code] || ["—", "cloud"];
 }
 
+// Night hours (Open-Meteo is_day = 0) swap the sun for a moon.
+export function wxIcon(code, night) {
+  const ic = wmo(code)[1];
+  return night ? ({ sun: "moon", pcloud: "pcloudN" }[ic] || ic) : ic;
+}
+
 const esc = (s) => String(s).replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
 const rrect = (x, y, w, h, r, attrs) => `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="${r}" ry="${r}" ${attrs}/>`;
 
@@ -37,8 +43,11 @@ function icon(key, x, y, s, warm = C.warm) {
   const cloud = (col = "#cdd9ef") => `<path d="M28 68 a18 18 0 0 1 2 -35 a24 24 0 0 1 45 -3 a16 16 0 0 1 1 38 Z" fill="${col}"/>`;
   const drops = (col, n) => Array.from({ length: n }, (_, i) => `<line x1="${34 + i * 16}" y1="72" x2="${30 + i * 16}" y2="88" stroke="${col}" stroke-width="5" stroke-linecap="round"/>`).join("");
   const flakes = (col) => Array.from({ length: 3 }, (_, i) => `<circle cx="${34 + i * 16}" cy="80" r="4" fill="${col}"/>`).join("");
+  const moon = `<path d="M50.3 18 A32 32 0 1 0 78.9 63.7 A27 27 0 0 1 50.3 18 Z" fill="#e3e9ff"/>`;
   switch (key) {
     case "sun": return g(sun);
+    case "moon": return g(moon);
+    case "pcloudN": return g(`<g transform="translate(-4 -12) scale(0.72)">${moon}</g>${cloud()}`);
     case "pcloud": return g(`<g transform="translate(-6 -10) scale(0.7)">${sun}</g>${cloud()}`);
     case "cloud": return g(cloud("#b9c6e0"));
     case "fog": return g(`${cloud("#b9c6e0")}${[78, 86].map((yy) => `<line x1="20" y1="${yy}" x2="82" y2="${yy}" stroke="${C.faint}" stroke-width="5" stroke-linecap="round"/>`).join("")}`);
@@ -85,7 +94,8 @@ function precipStrip(hours, x, y, w, { title, maxH = 56, n = 12, labelEvery = 3 
 
 // ---- pages ----
 function pageWeather(d, a) {
-  const [label, ic] = wmo(d.current.code);
+  const [label] = wmo(d.current.code);
+  const ic = wxIcon(d.current.code, d.current.night);
   const x0 = a.x + 44;
   const divX = a.x + 560;
   const n = d.days.length, gap = 16, pad = 44;
@@ -121,7 +131,7 @@ function pageHourly(d, a) {
   const tmin = Math.min(...temps), tmax = Math.max(...temps), span = Math.max(1, tmax - tmin);
   const cols = d.hours.slice(0, n).map((h, i) => {
     const x = a.x + pad + i * (colW + gap), cx = x + colW / 2;
-    const [, ic] = wmo(h.code);
+    const ic = wxIcon(h.code, h.night);
     const barH = 30 + ((h.temp - tmin) / span) * barMax;
     const barY = botBase - barH;
     return `<g>
@@ -134,7 +144,7 @@ function pageHourly(d, a) {
   }).join("");
   return `
     <line x1="${a.x + pad}" y1="${botBase}" x2="${a.x + a.w - pad}" y2="${botBase}" stroke="${C.cardEdge}" stroke-width="2"/>
-    <text x="${a.x + pad}" y="${botBase + 32}" font-size="20" fill="${C.faint}">precip</text>
+    <text x="${a.x + pad}" y="${botBase + 70}" font-size="18" font-weight="700" fill="${C.faint}" letter-spacing="1">RAIN CHANCE</text>
     ${cols}`;
 }
 
