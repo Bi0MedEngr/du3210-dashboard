@@ -1,14 +1,29 @@
 import { initWasm, Resvg } from "@resvg/resvg-wasm";
 import resvgWasm from "@resvg/resvg-wasm/index_bg.wasm";
-import regularTtf from "../../fonts/DejaVuSans.ttf";
-import boldTtf from "../../fonts/DejaVuSans-Bold.ttf";
-import { renderSVG, PAGES, tapTargets, RADAR, radarLabelsSVG } from "../../dashboard.mjs";
+import dejavuR from "../../fonts/DejaVuSans-Regular.ttf";
+import dejavuB from "../../fonts/DejaVuSans-Bold.ttf";
+import interR from "../../fonts/Inter-Regular.ttf";
+import interB from "../../fonts/Inter-Bold.ttf";
+import nunitoR from "../../fonts/Nunito-Regular.ttf";
+import nunitoB from "../../fonts/Nunito-Bold.ttf";
+import barlowR from "../../fonts/Barlow-Regular.ttf";
+import barlowB from "../../fonts/Barlow-Bold.ttf";
+import rajdhaniR from "../../fonts/Rajdhani-Regular.ttf";
+import rajdhaniB from "../../fonts/Rajdhani-Bold.ttf";
+import monoR from "../../fonts/JetBrainsMono-Regular.ttf";
+import monoB from "../../fonts/JetBrainsMono-Bold.ttf";
+import { renderSVG, ALL_PAGES, FONTS, tapTargets, RADAR, radarLabelsSVG } from "../../dashboard.mjs";
 import { resolveConfig, getWeather, buildData, SAMPLE, buildClaude, radarCapsUrl, radarFrameUrl, radarTimes, radarLabel, RADAR_TIME } from "../../data.mjs";
 import radarBasePng from "../assets/radar_base.png";
 import RADAR_AREA from "../assets/radar_area.json";
 
-const REG = new Uint8Array(regularTtf);
-const BOLD = new Uint8Array(boldTtf);
+// Subset fonts (tools/make_fonts.py); DejaVu Sans is always loaded as the fallback.
+const FONT_FILES = {
+  dejavu: [dejavuR, dejavuB], inter: [interR, interB], nunito: [nunitoR, nunitoB],
+  barlow: [barlowR, barlowB], rajdhani: [rajdhaniR, rajdhaniB], mono: [monoR, monoB],
+};
+const fontBufs = (ids) => [...new Set(["dejavu", ...ids])].flatMap((id) => FONT_FILES[id].map((b) => new Uint8Array(b)));
+const fontParam = (url) => (FONT_FILES[url.searchParams.get("font")] ? url.searchParams.get("font") : "dejavu");
 
 let wasmReady;
 let radarBaseHref;  // data: URL of the basemap, built once per isolate
@@ -24,9 +39,9 @@ async function radarFrameTimes() {
 
 const fetchRadarFrame = (t) => fetch(radarFrameUrl(RADAR_AREA, t), { cf: { cacheTtl: 86400, cacheEverything: true } });
 
-async function renderPng(svg) {
+async function renderPng(svg, fontIds = ["dejavu"]) {
   await ensureWasm();
-  return new Resvg(svg, { font: { fontBuffers: [REG, BOLD], defaultFontFamily: "DejaVu Sans", loadSystemFonts: false } }).render().asPng();
+  return new Resvg(svg, { font: { fontBuffers: fontBufs(fontIds), defaultFontFamily: "DejaVu Sans", loadSystemFonts: false } }).render().asPng();
 }
 
 // Rendering is close to the free plan's CPU limit (error 1102 -> 503), so keep each
@@ -68,15 +83,16 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     if (url.pathname === "/health") return new Response("ok");
-    if (url.pathname === "/layout.txt") return new Response(tapTargets(), { headers: { "content-type": "text/plain", "cache-control": "no-store" } });
+    if (url.pathname === "/layout.txt") return new Response(tapTargets(Number(url.searchParams.get("v")) || 1), { headers: { "content-type": "text/plain", "cache-control": "no-store" } });
 
     const cfg = resolveConfig(url.search);
+    const font = fontParam(url);
     // Device radar animation (see client radar_fetch): geometry, basemap, frame list.
     if (url.pathname === "/radar.txt") {
       const times = await radarFrameTimes();
       const labels = times.map((t) => radarLabel(t, cfg.tz));
       const body = `${RADAR.dx} ${RADAR.dy} ${RADAR.dw} ${RADAR.dh} ${RADAR.r}\nbase /radar/base.png\n` +
-        (times.length ? `labels /radar/labels.png?l=${labels.map(encodeURIComponent).join(",")}\n` : "") +
+        (times.length ? `labels /radar/labels.png?font=${font}&l=${labels.map(encodeURIComponent).join(",")}\n` : "") +
         times.map((t) => `frame /radar/f?t=${t}\n`).join("");
       return new Response(body, { headers: { "content-type": "text/plain", "cache-control": "no-store" } });
     }
@@ -90,15 +106,15 @@ export default {
     if (url.pathname === "/radar/labels.png") {
       const labels = (url.searchParams.get("l") || "").split(",").filter((l) => /^[0-9: APM]{1,9}$/.test(l)).slice(0, 16);
       if (!labels.length) return new Response("no labels\n", { status: 400 });
-      const key = `labels|${labels.join(",")}`;
+      const key = `labels|${font}|${labels.join(",")}`;
       const hit = RENDERED.get(key);
-      const png = hit ? hit.png : await renderPng(radarLabelsSVG(labels));
+      const png = hit ? hit.png : await renderPng(radarLabelsSVG(labels, font), [font]);
       if (!hit) RENDERED.set(key, { at: Date.now(), png });
       return pngResponse(png, 3600);
     }
 
     let page = url.searchParams.get("page");
-    if (!PAGES.some((p) => p.id === page)) page = PAGES[0].id;
+    if (!ALL_PAGES().some((p) => p.id === page)) page = ALL_PAGES()[0].id;
 
     const cacheKey = `${url.search}|${keyOk(url, env)}`;
     const hit = RENDERED.get(cacheKey);
@@ -128,7 +144,8 @@ export default {
 
     data.claude = keyOk(url, env) ? await claudeUsage(env, cfg) : null;
 
-    const png = await renderPng(renderSVG(data, { page }));
+    data.fontId = font;
+    const png = await renderPng(renderSVG(data, { page, font }), page === "settings" ? FONTS.map((f) => f.id) : [font]);
     if (RENDERED.size > 50) RENDERED.clear();
     RENDERED.set(cacheKey, { at: Date.now(), png });
     return pngResponse(png);

@@ -1,6 +1,17 @@
 export const W = 1600, H = 600;
 export const RAIL_W = 200;
 export const FONT = "'DejaVu Sans', Helvetica, Arial, sans-serif";
+// Selectable fonts (Settings page). Files: fonts/<file>-{Regular,Bold}.ttf from tools/make_fonts.py.
+export const FONTS = [
+  { id: "dejavu", name: "DejaVu Sans", family: "DejaVu Sans", file: "DejaVuSans" },
+  { id: "inter", name: "Inter", family: "Inter", file: "Inter" },
+  { id: "nunito", name: "Nunito", family: "Nunito", file: "Nunito" },
+  { id: "barlow", name: "Barlow", family: "Barlow", file: "Barlow" },
+  { id: "rajdhani", name: "Rajdhani", family: "Rajdhani", file: "Rajdhani" },
+  { id: "mono", name: "JetBrains Mono", family: "JetBrains Mono", file: "JetBrainsMono" },
+];
+export const fontById = (id) => FONTS.find((f) => f.id === id) || FONTS[0];
+const fontStack = (id) => `'${fontById(id).family}', 'DejaVu Sans', sans-serif`;
 
 const C = {
   bg0: "#0b1120", bg1: "#111c32", rail: "#0e1830", card: "#16233f", cardEdge: "#223150",
@@ -190,12 +201,46 @@ function pageRadar(d, a) {
 
 // Frame-time labels for the device animation: one 200x40 row per label, newest last.
 export const RADAR_LABEL = { w: 200, h: 40 };
-export function radarLabelsSVG(labels) {
+export function radarLabelsSVG(labels, font) {
   const { w, h } = RADAR_LABEL;
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h * labels.length}" font-family="${FONT}">
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h * labels.length}" font-family="${fontStack(font)}">
   ${labels.map((l, i) => `${rrect(2, i * h + 2, w - 4, h - 4, 10, `fill="${C.bg0}" fill-opacity="0.82"`)}
     <text x="${w / 2}" y="${i * h + 29}" text-anchor="middle" font-size="23" font-weight="700" fill="${i === labels.length - 1 ? C.accent : C.ink}">${esc(l)}</text>`).join("")}
 </svg>`;
+}
+
+// ---- settings
+// Font cards, 3 x 2. Tapping one sends "set:font=<id>" (client-side setting, see dash.c).
+export function settingsCards() {
+  const x0 = RAIL_W + 44, y0 = 104, gap = 24, cols = 3, w = (W - x0 - 44 - gap * (cols - 1)) / cols, h = 196;
+  return FONTS.map((f, i) => ({ font: f, x: Math.round(x0 + (i % cols) * (w + gap)), y: y0 + Math.floor(i / cols) * (h + gap), w: Math.round(w), h }));
+}
+
+function pageSettings(d) {
+  const cur = fontById(d.fontId).id;
+  return settingsCards().map(({ font, x, y, w, h }) => {
+    const on = font.id === cur;
+    return `<g font-family="${fontStack(font.id)}">
+      ${rrect(x, y, w, h, 20, `fill="${on ? C.accentDim : C.card}" stroke="${on ? C.accent : C.cardEdge}" stroke-width="${on ? 3 : 1.5}"`)}
+      <text x="${x + 28}" y="${y + 104}" font-size="88" font-weight="800" fill="${C.ink}">${esc(d.time.hhmm)}<tspan font-size="36" fill="${C.sub}" dx="8">${esc(d.time.ampm)}</tspan></text>
+      <text x="${x + 30}" y="${y + 154}" font-size="27" font-weight="700" fill="${on ? C.accent : C.sub}">${esc(font.name)}</text>
+      <text x="${x + 30}" y="${y + 182}" font-size="19" fill="${C.faint}">${d.current.temp}° ${esc(wmo(d.current.code)[0])}</text>
+      ${on ? `<circle cx="${x + w - 34}" cy="${y + 34}" r="15" fill="${C.accent}"/><path d="M${x + w - 41} ${y + 34} l5 5 l9 -10" fill="none" stroke="${C.bg0}" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>` : ""}
+    </g>`;
+  }).join("") + `<text x="${RAIL_W + 44}" y="${H - 28}" font-size="20" fill="${C.faint}">Font for every page. Saved on the mirror.</text>`;
+}
+export const SETTINGS = { id: "settings", label: "Settings", render: pageSettings, header: () => ({ left: "SETTINGS · FONT", right: "" }) };
+export const ALL_PAGES = () => [...PAGES, SETTINGS];
+
+// Top-right cog that opens Settings (tap target in tapTargets).
+const COG = { cx: W - 40, cy: 42, r: 17 };
+function cog(on) {
+  const { cx, cy, r } = COG, col = on ? C.accent : C.faint;
+  const teeth = Array.from({ length: 8 }, (_, i) => {
+    const a = (i * Math.PI) / 4, c = Math.cos(a), s = Math.sin(a);
+    return `<line x1="${(cx + c * r * 0.62).toFixed(1)}" y1="${(cy + s * r * 0.62).toFixed(1)}" x2="${(cx + c * r).toFixed(1)}" y2="${(cy + s * r).toFixed(1)}" stroke="${col}" stroke-width="${(r * 0.34).toFixed(1)}"/>`;
+  }).join("");
+  return `<g>${teeth}<circle cx="${cx}" cy="${cy}" r="${(r * 0.62).toFixed(1)}" fill="none" stroke="${col}" stroke-width="${(r * 0.3).toFixed(1)}"/></g>`;
 }
 
 const LEVEL = { ok: "#4cd97b", warn: "#ffc83d", bad: "#ff5a5a" };
@@ -203,7 +248,7 @@ const level = (pct) => (pct >= 85 ? LEVEL.bad : pct >= 60 ? LEVEL.warn : LEVEL.o
 const ago = (s) => (s < 60 ? `${s}s ago` : s < 3600 ? `${Math.round(s / 60)}m ago` : `${Math.round(s / 3600)}h ago`);
 const STALE_S = 15 * 60;
 
-function ring(cx, cy, r, sw, w, label) {
+function ring(cx, cy, r, sw, w, label, resetSize = 22) {
   if (!w) {
     return `<circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="${C.cardEdge}" stroke-width="${sw}"/>
       <text x="${cx}" y="${cy + 18}" text-anchor="middle" font-size="56" font-weight="800" fill="${C.faint}">\u2014</text>
@@ -214,7 +259,7 @@ function ring(cx, cy, r, sw, w, label) {
     ${p > 0 ? `<circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="${col}" stroke-width="${sw}" stroke-linecap="round" stroke-dasharray="${(len * p).toFixed(1)} ${len.toFixed(1)}" transform="rotate(-90 ${cx} ${cy})"/>` : ""}
     <text x="${cx}" y="${cy + 30}" text-anchor="middle" font-size="96" font-weight="800" fill="${C.ink}">${Math.round(w.pct)}<tspan font-size="44" fill="${C.sub}">%</tspan></text>
     <text x="${cx}" y="${cy + r + sw + 44}" text-anchor="middle" font-size="22" font-weight="700" fill="${C.sub}" letter-spacing="1">${esc(label)}</text>
-    ${w.resetIn ? `<text x="${cx}" y="${cy + r + sw + 78}" text-anchor="middle" font-size="22" fill="${C.faint}">resets in ${esc(w.resetIn)} \u00b7 ${esc(w.resetAt)}</text>` : ""}`;
+    ${w.resetIn ? `<text x="${cx}" y="${cy + r + sw + 78}" text-anchor="middle" font-size="${resetSize}" fill="${C.faint}">resets in ${esc(w.resetIn)} \u00b7 ${esc(w.resetAt)}</text>` : ""}`;
 }
 
 function pageClaude(d, a) {
@@ -228,8 +273,8 @@ function pageClaude(d, a) {
   const px = a.x + 930;
   const stale = c.age > STALE_S;
   return `
-    ${ring(a.x + 250, cy, r, sw, c.five, "5-HOUR SESSION")}
-    ${ring(a.x + 640, cy, r, sw, c.week, "7-DAY WEEK")}
+    ${ring(a.x + 250, cy, r, sw, c.five, "5-HOUR SESSION", d.fontId === "mono" ? 17 : 22)}
+    ${ring(a.x + 640, cy, r, sw, c.week, "7-DAY WEEK", d.fontId === "mono" ? 17 : 22)}
     <text x="${px}" y="170" font-size="22" font-weight="700" fill="${C.sub}" letter-spacing="1">CONTEXT</text>
     <text x="${px}" y="262" font-size="96" font-weight="800" fill="${C.ink}">${c.ctx ? Math.round(c.ctx.pct) : "\u2014"}<tspan font-size="44" fill="${C.sub}">${c.ctx ? "%" : ""}</tspan></text>
     <text x="${px}" y="304" font-size="26" fill="${C.faint}">${c.ctx ? `${esc(c.ctx.used)} / ${esc(c.ctx.size)} tokens` : ""}</text>
@@ -265,10 +310,17 @@ const railSlotH = () => Math.min(128, Math.floor((H - railTop() - 8) / PAGES.len
 
 // Touch regions for the device client, as text lines "x y w h pageId".
 // The device reads this from the Worker (/layout.txt), so moving the rail never needs a reflash.
-export function tapTargets() {
+// "x y w h target [page]": target is a page id, or "set:key=value" (a client setting);
+// rows with a page only count on that page. v2 adds the cog and the Settings page,
+// which older clients (no per-page rows, no settings) don't get.
+export function tapTargets(v = 1) {
   const top = railTop(), slotH = railSlotH();
   const rows = [[0, 0, RAIL_W, top, "claude"]];
   PAGES.forEach((p, i) => rows.push([0, top + i * slotH, RAIL_W, i === PAGES.length - 1 ? H - (top + i * slotH) : slotH, p.id]));
+  if (v >= 2) {
+    rows.push([W - 100, 0, 100, 100, "settings"]);
+    settingsCards().forEach((c) => rows.push([c.x, c.y, c.w, c.h, `set:font=${c.font.id}`, "settings"]));
+  }
   return rows.map((r) => r.join(" ")).join("\n") + "\n";
 }
 
@@ -294,15 +346,17 @@ function rail(active, claude) {
 }
 
 export function renderSVG(d, opts = {}) {
-  const active = PAGES.some((p) => p.id === opts.page) ? opts.page : PAGES[0].id;
-  const page = PAGES.find((p) => p.id === active);
+  const pages = ALL_PAGES();
+  const active = pages.some((p) => p.id === opts.page) ? opts.page : PAGES[0].id;
+  const page = pages.find((p) => p.id === active);
   const a = { x: RAIL_W, y: 0, w: W - RAIL_W, h: H };
   const hdr = page.header ? page.header(d) : { left: d.place.toUpperCase(), right: `updated ${d.updated}` };
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" font-family="${FONT}">
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" font-family="${fontStack(opts.font)}">
   <defs><linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${C.bg1}"/><stop offset="1" stop-color="${C.bg0}"/></linearGradient></defs>
   <rect width="${W}" height="${H}" fill="url(#bg)"/>
   <text x="${a.x + 44}" y="58" font-size="25" font-weight="700" fill="${C.sub}" letter-spacing="2">${esc(hdr.left)}</text>
-  <text x="${W - 44}" y="58" text-anchor="end" font-size="21" fill="${C.faint}">${esc(hdr.right)}</text>
+  <text x="${W - 84}" y="58" text-anchor="end" font-size="21" fill="${C.faint}">${esc(hdr.right)}</text>
+  ${opts.cog === false ? "" : cog(active === "settings")}
   ${page.render(d, a)}
   ${rail(active, d.claude)}
 </svg>`;

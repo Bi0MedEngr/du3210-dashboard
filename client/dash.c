@@ -9,6 +9,7 @@
 //   DASH_TOUCH    "swap", "invx", "invy" (comma list) to fix touch orientation
 //   DASH_SD       SD mount point for firmware updates (default /mnt/extsd)
 //   DASH_RADAR_MS ms per radar frame (default 300); the newest frame holds 2 s
+// Settings chosen on the Settings page (font) are kept in /etc/dash/settings.
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
@@ -325,14 +326,14 @@ static uint8_t *http_get(const char *path, size_t *outlen) {
 
 // ---------------------------------------------------------------- tap layout
 #define MAXT 32
-typedef struct { int x, y, w, h; char page[24]; } tap_t;
+typedef struct { int x, y, w, h; char page[40], only[24]; } tap_t;  // only: active on that page
 static tap_t taps[MAXT];
 static int ntaps;
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;  // guards taps and the fetch state below
 
 static void load_layout(void) {
   size_t n;
-  char *b = (char *)http_get("/layout.txt", &n);
+  char *b = (char *)http_get("/layout.txt?v=2", &n);
   if (!b) return;
   b = realloc(b, n + 1);
   b[n] = 0;
@@ -340,7 +341,7 @@ static void load_layout(void) {
   int k = 0;
   char *save = NULL;
   for (char *line = strtok_r(b, "\n", &save); line && k < MAXT; line = strtok_r(NULL, "\n", &save))
-    if (sscanf(line, "%d %d %d %d %23s", &t[k].x, &t[k].y, &t[k].w, &t[k].h, t[k].page) == 5) k++;
+    if (t[k].only[0] = 0, sscanf(line, "%d %d %d %d %39s %23s", &t[k].x, &t[k].y, &t[k].w, &t[k].h, t[k].page, t[k].only) >= 5) k++;
   free(b);
   if (!k) return;
   pthread_mutex_lock(&mu);
@@ -350,12 +351,17 @@ static void load_layout(void) {
   logf_("layout: %d tap regions", k);
 }
 
-static const char *tap_page(int x, int y) {
-  for (int i = 0; i < ntaps; i++)
-    if (x >= taps[i].x && x < taps[i].x + taps[i].w && y >= taps[i].y && y < taps[i].y + taps[i].h)
-      return taps[i].page;
+// The target of a tap at x,y on page cur (NULL = any page): page-only rows come first.
+static const char *tap_on(int x, int y, const char *cur) {
+  for (int pass = 0; pass < 2; pass++)
+    for (int i = 0; i < ntaps; i++) {
+      if (pass == 0 ? !taps[i].only[0] || !cur || strcmp(taps[i].only, cur) : taps[i].only[0] != 0) continue;
+      if (x >= taps[i].x && x < taps[i].x + taps[i].w && y >= taps[i].y && y < taps[i].y + taps[i].h)
+        return taps[i].page;
+    }
   return NULL;
 }
+__attribute__((unused)) static const char *tap_page(int x, int y) { return tap_on(x, y, NULL); }
 
 // ---------------------------------------------------------------- touch
 static struct {
@@ -526,6 +532,66 @@ static void sd_check(const char *mnt) {
   closedir(d);
 }
 
+// ---------------------------------------------------------------- settings
+// key=value lines in /etc/dash/settings (the rootfs overlay), sent with every page and
+// radar request as &key=value. Set by Settings-page taps ("set:key=value").
+#define SETTINGS_FILE "/etc/dash/settings"
+static char settings_q[160];  // "&font=inter..."; guarded by mu once the fetch thread runs
+
+static int setting_ok(const char *kv) {
+  const char *eq = strchr(kv, '=');
+  return eq && eq > kv && strlen(kv) < 40 && strspn(kv, "abcdefghijklmnopqrstuvwxyz0123456789_-=") == strlen(kv);
+}
+
+static void settings_load(void) {
+  settings_q[0] = 0;
+  FILE *f = fopen(SETTINGS_FILE, "r");
+  if (!f) return;
+  char line[64];
+  while (fgets(line, sizeof line, f)) {
+    line[strcspn(line, "\r\n")] = 0;
+    if (setting_ok(line) && strlen(settings_q) + strlen(line) + 2 < sizeof settings_q)
+      strcat(settings_q, "&"), strcat(settings_q, line);
+  }
+  fclose(f);
+  logf_("settings: %s", settings_q[0] ? settings_q + 1 : "(defaults)");
+}
+
+// Replace or add key=value; returns 1 if anything changed. Call with mu held.
+static int settings_set(const char *kv) {
+  if (!setting_ok(kv)) return 0;
+  size_t kl = strchr(kv, '=') - kv + 1;
+  char out[sizeof settings_q] = "";
+  int changed = 1;
+  for (char *p = settings_q; *p == '&';) {
+    char *e = strchr(p + 1, '&');
+    size_t l = e ? (size_t)(e - p - 1) : strlen(p + 1);
+    if (!strncmp(p + 1, kv, kl)) {
+      if (l == strlen(kv) && !strncmp(p + 1, kv, l)) changed = 0;
+    } else if (strlen(out) + l + 2 < sizeof out) {
+      strcat(out, "&"), strncat(out, p + 1, l);
+    }
+    p = e ? e : p + 1 + l;
+  }
+  if (!changed) return 0;
+  if (strlen(out) + strlen(kv) + 2 >= sizeof out) return 0;
+  strcat(out, "&"), strcat(out, kv);
+  strcpy(settings_q, out);
+  FILE *f = fopen(SETTINGS_FILE ".tmp", "w");
+  if (f) {
+    for (char *p = settings_q; *p == '&';) {
+      char *e = strchr(p + 1, '&');
+      fprintf(f, "%.*s\n", e ? (int)(e - p - 1) : (int)strlen(p + 1), p + 1);
+      p = e ? e : p + strlen(p);
+    }
+    fclose(f);
+    rename(SETTINGS_FILE ".tmp", SETTINGS_FILE);
+    sync();
+  }
+  logf_("setting %s", kv);
+  return 1;
+}
+
 // ---------------------------------------------------------------- background fetching
 // A fetch thread keeps a decoded copy of every page (one per page in the layout) and the
 // radar frames, so a tap shows the stored page at once and the screen never waits on the
@@ -552,9 +618,12 @@ static page_t *page_slot(const char *name) {  // call with mu held
 }
 
 static int fetch_page(const char *name) {
-  char path[64];
+  char path[256], q[sizeof settings_q];
+  pthread_mutex_lock(&mu);
+  snprintf(q, sizeof q, "%s", settings_q);
+  pthread_mutex_unlock(&mu);
   // radar=0: the client draws the radar map and frames itself (see radar_fetch).
-  snprintf(path, sizeof path, strcmp(name, "radar") ? "/?page=%s" : "/?page=%s&radar=0", name);
+  snprintf(path, sizeof path, "/?page=%s%s%s", name, strcmp(name, "radar") ? "" : "&radar=0", q);
   size_t n;
   uint8_t *png = http_get(path, &n);
   if (!png) return -1;
@@ -604,12 +673,16 @@ static void radar_fetch(void) {
   rad.retry = t0 + 30;  // until this succeeds
   pthread_mutex_unlock(&mu);
   size_t n;
-  char *txt = (char *)http_get("/radar.txt", &n);
+  char rpath[200];
+  pthread_mutex_lock(&mu);
+  snprintf(rpath, sizeof rpath, "/radar.txt?v=2%s", settings_q);
+  pthread_mutex_unlock(&mu);
+  char *txt = (char *)http_get(rpath, &n);
   if (!txt) return;
   txt = realloc(txt, n + 1);
   txt[n] = 0;
   int g[5] = {0}, nf = 0;
-  char bpath[112] = "", lpath[400] = "", fpath[RMAX][112];
+  char bpath[112] = "", lpath[420] = "", fpath[RMAX][112];
   char *save = NULL, *line = strtok_r(txt, "\n", &save);
   if (!line || sscanf(line, "%d %d %d %d %d", &g[0], &g[1], &g[2], &g[3], &g[4]) < 4 || g[2] <= 0 || g[3] <= 0) {
     free(txt);
@@ -778,9 +851,9 @@ static void *fetcher(void *arg) {
   return NULL;
 }
 
-static const char *tap_page_locked(int x, int y, char *out, size_t n) {
+static const char *tap_page_locked(int x, int y, const char *cur, char *out, size_t n) {
   pthread_mutex_lock(&mu);
-  const char *p = tap_page(x, y);
+  const char *p = tap_on(x, y, cur);
   if (p) snprintf(out, n, "%s", p);
   pthread_mutex_unlock(&mu);
   return p ? out : NULL;
@@ -806,6 +879,7 @@ int main(int argc, char **argv) {
   touch_open();
   fill(0, 0, LW, LH, 11, 17, 32);
   present();
+  settings_load();
   load_layout();
   pthread_t th;
   if (pthread_create(&th, NULL, fetcher, NULL)) return logf_("pthread_create failed"), 1;
@@ -845,8 +919,17 @@ int main(int argc, char **argv) {
     struct pollfd pf = {.fd = ts.fd, .events = POLLIN};
     if (ts.fd >= 0 && poll(&pf, 1, wait_ms) > 0) {
       int x, y;
-      char pg[24];
-      if (touch_read(&x, &y) && tap_page_locked(x, y, pg, sizeof pg) && strcmp(pg, page)) {
+      char pg[40] = "";
+      if (touch_read(&x, &y) && tap_page_locked(x, y, page, pg, sizeof pg) && !strncmp(pg, "set:", 4)) {
+        pthread_mutex_lock(&mu);
+        if (settings_set(pg + 4)) {  // every stored page and the radar labels are now stale
+          for (int i = 0; i < npages; i++) pages[i].at = 0, pages[i].retry = 0;
+          rad.at = 0, rad.retry = 0;
+          kick = 1;
+          pthread_cond_signal(&wake);
+        }
+        pthread_mutex_unlock(&mu);
+      } else if (*pg && strncmp(pg, "set:", 4) && strcmp(pg, page)) {
         snprintf(page, sizeof page, "%s", pg);
         pthread_mutex_lock(&mu);
         snprintf(want, sizeof want, "%s", page);
