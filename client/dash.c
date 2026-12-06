@@ -65,6 +65,7 @@ static struct {
   uint8_t *mem, *vis;
   size_t len;
 } fb;
+static int g2d_swizzle = -1;  // see pack()
 
 // Allwinner sunxi fb ioctls, as used by the stock app.
 #define FBIO_CACHE_SYNC 0x4630
@@ -97,13 +98,23 @@ static int fb_open(void) {
     if (ioctl(fb.fd, FBIOPAN_DISPLAY, &fb.v)) logf_("pan: %s", strerror(errno));
   }
   fb.vis = fb.mem;
+  {
+    const char *m = getenv("DASH_PRESENT"), *z = getenv("DASH_SWIZZLE");
+    int rot_sw = !m || !strcmp(m, "dirty") || !strcmp(m, "stock");
+    (void)rot_sw;
+    g2d_swizzle = z ? atoi(z) : 0;
+    if (g2d_swizzle) logf_("g2d swizzle on");
+  }
   const char *r = getenv("DASH_ROTATE");
   fb.rot = r ? atoi(r) : (fb.v.xres < fb.v.yres ? 90 : 0);
   logf_("rotation %d", fb.rot);
   return 0;
 }
 
+// DASH_SWIZZLE=1 writes pixels as B<<24|G<<16|R<<8|0xff. Not needed on the DU3210: a
+// byte-level test card showed the panel takes plain ARGB8888 through the rotation.
 static inline uint32_t pack(uint8_t r, uint8_t g, uint8_t b) {
+  if (g2d_swizzle > 0) return (uint32_t)b << 24 | (uint32_t)g << 16 | (uint32_t)r << 8 | 0xff;
   const struct fb_var_screeninfo *v = &fb.v;
   uint32_t p = ((uint32_t)(r >> (8 - v->red.length)) << v->red.offset) |
                ((uint32_t)(g >> (8 - v->green.length)) << v->green.offset) |
@@ -146,6 +157,32 @@ static void fill(int x0, int y0, int w, int h, uint8_t r, uint8_t g, uint8_t b) 
     for (int x = x0; x < x0 + w; x++) plot(x, y, p);
 }
 
+// The kernel's rotation_sw "checkout" only swaps the layer's screen window (x<->y,
+// w<->h) instead of restoring it, then rotates it again. Starting from the window the
+// fb driver sets up (0,0,600,1600 on this panel) that alternates between two wrong
+// windows, one pan to the next, and only the first 600 columns ever show.
+// (0,0,600,1600) after rotation is a fixed point of that cycle, so put it there once
+// through /dev/disp (DISP_LAYER_GET/SET_CONFIG, struct disp_layer_config: screen_win
+// at +8, channel +0xc4, layer +0xc8, 0xd0 bytes) and check it before each frame.
+#define DISP_LAYER_SET_CONFIG 0x47
+#define DISP_LAYER_GET_CONFIG 0x48
+static void fix_layer_window(void) {
+  static int disp = -2;
+  if (disp == -2 && (disp = open("/dev/disp", O_RDWR)) < 0) logf_("open /dev/disp: %s", strerror(errno));
+  if (disp < 0) return;
+  uint8_t cfg[0xd0] __attribute__((aligned(8)));
+  memset(cfg, 0, sizeof cfg);
+  *(uint32_t *)(cfg + 0xc4) = getenv("DASH_LAYER_CH") ? atoi(getenv("DASH_LAYER_CH")) : 2;
+  unsigned long a[4] = {0, (unsigned long)cfg, 1, 0};
+  if (ioctl(disp, DISP_LAYER_GET_CONFIG, a)) return;
+  int32_t *w = (int32_t *)(cfg + 8);
+  int32_t want[4] = {0, 0, (int32_t)fb.v.yres, (int32_t)fb.v.xres};
+  if (!cfg[0xc0] || !memcmp(w, want, sizeof want)) return;
+  logf_("layer window %d,%d,%d,%d -> %d,%d,%d,%d", w[0], w[1], w[2], w[3], want[0], want[1], want[2], want[3]);
+  memcpy(w, want, sizeof want);
+  if (ioctl(disp, DISP_LAYER_SET_CONFIG, a)) logf_("DISP_LAYER_SET_CONFIG: %s", strerror(errno));
+}
+
 // Hand the finished frame to the display. The panel is a 600x1600 portrait MIPI panel
 // and the kernel's disp rotation_sw turns the 1600x600 fb into it, but only the dirty
 // rectangle, which it reads from var.reserved[0..3] = x, y, w, h on FBIOPAN_DISPLAY
@@ -163,11 +200,23 @@ static void present(void) {
       unsigned long sync[2] = {(unsigned long)fb.mem, (unsigned long)fb.v.yres * fb.f.line_length};
       if (ioctl(fb.fd, FBIO_CACHE_SYNC, sync)) logf_("FBIO_CACHE_SYNC: %s", strerror(errno));
     }
-    v.reserved[0] = 0;
-    v.reserved[1] = 0;
-    v.reserved[2] = fb.v.xres;
-    v.reserved[3] = fb.v.yres;
-    if (ioctl(fb.fd, FBIOPAN_DISPLAY, &v)) logf_("pan: %s", strerror(errno));
+    if (fb.v.xres > fb.v.yres) fix_layer_window();
+    // DASH_DIRTY="x,y,w,h[;x,y,w,h...]" overrides the rectangle(s); one pan each.
+    const char *d = getenv("DASH_DIRTY");
+    if (!d || !*d) {
+      v.reserved[0] = 0, v.reserved[1] = 0, v.reserved[2] = fb.v.xres, v.reserved[3] = fb.v.yres;
+      if (ioctl(fb.fd, FBIOPAN_DISPLAY, &v)) logf_("pan: %s", strerror(errno));
+      return;
+    }
+    while (*d) {
+      unsigned r[4] = {0};
+      if (sscanf(d, "%u,%u,%u,%u", &r[0], &r[1], &r[2], &r[3]) != 4) break;
+      for (int i = 0; i < 4; i++) v.reserved[i] = r[i];
+      if (ioctl(fb.fd, FBIOPAN_DISPLAY, &v)) logf_("pan %u,%u,%u,%u: %s", r[0], r[1], r[2], r[3], strerror(errno));
+      d = strchr(d, ';');
+      if (!d) break;
+      d++;
+    }
   } else if (!strcmp(m, "pan")) {
     if (ioctl(fb.fd, FBIOPAN_DISPLAY, &v)) logf_("pan: %s", strerror(errno));
   } else if (!strcmp(m, "put")) {
