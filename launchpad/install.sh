@@ -8,8 +8,14 @@ cd "$(dirname "$0")"
 APP="$HOME/Library/Application Support/du3210-launchpad"
 CFG="$HOME/.config/du3210-launchpad"
 PLIST="$HOME/Library/LaunchAgents/com.du3210.launchpad.plist"
-PY=$(command -v python3 || true)
-[ -n "$PY" ] || { echo "python3 not found (install the Xcode command line tools: xcode-select --install)"; exit 1; }
+# First python3 that has CA certificates (python.org builds ship without them until
+# "Install Certificates.command" is run, and then can't reach the Worker over HTTPS).
+PY=
+for p in "$(command -v python3 || true)" /opt/homebrew/bin/python3 /usr/local/bin/python3 /usr/bin/python3; do
+  [ -x "$p" ] && [ "$("$p" -c "import ssl;print(ssl.create_default_context().cert_store_stats()['x509_ca'] > 0)" 2>/dev/null)" = True ] && { PY=$p; break; }
+done
+[ -n "$PY" ] || { echo "no python3 with CA certificates (install the Xcode command line tools: xcode-select --install)"; exit 1; }
+echo "using $PY"
 mkdir -p "$APP" "$CFG"
 cp launchpad.py "$APP/"
 # A shared button file next to the repo (du3210/launchpad-config/buttons.json, e.g. in Dropbox)
