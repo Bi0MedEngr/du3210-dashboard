@@ -431,7 +431,7 @@ static int launch_icon = 0, launch_icon_top = 0;  // icon box in a launch cell (
 
 static void load_layout(void) {
   size_t n;
-  char *b = (char *)http_get("/layout.txt?v=5", &n);
+  char *b = (char *)http_get("/layout.txt?v=6", &n);
   if (!b) return;
   b = realloc(b, n + 1);
   b[n] = 0;
@@ -1595,7 +1595,7 @@ int main(int argc, char **argv) {
   pthread_t th;
   if (pthread_create(&th, NULL, fetcher, NULL)) return logf_("pthread_create failed"), 1;
 
-  char page[24] = "weather";
+  char page[24] = "weather", back_page[24] = "weather";  // back_page: where the cog returns from Settings
   unsigned shown_gen = 0, shown_rgen = 0, shown_lgen = 0, shown_npgen = 0, shown_lggen = 0;
   int shown_np = -1;  // progress shown: seconds * 4096 + bar pixels
   int shown_lp = 0;   // launch tile flash state on screen
@@ -1844,7 +1844,9 @@ int main(int argc, char **argv) {
           pthread_mutex_unlock(&mu);
         } else {
           char pg[40] = "";
-          if (tap_page_locked(x, y, page, pg, sizeof pg) && !strncmp(pg, "set:", 4)) {
+          const char *got = tap_page_locked(x, y, page, pg, sizeof pg);
+          if (!strcmp(pg, "back")) snprintf(pg, sizeof pg, "%s", back_page);  // the cog again: close Settings
+          if (got && !strncmp(pg, "set:", 4)) {
             pthread_mutex_lock(&mu);
             if (!strncmp(pg + 4, "font=", 5)) {  // tint the tapped card now; the page in the new font follows
               static const uint8_t blue[3] = {74, 168, 255};
@@ -1891,6 +1893,7 @@ int main(int argc, char **argv) {
           } else if (!strcmp(pg, "logs") && !strcmp(page, "logs")) {  // the Logs tab again: back to the newest
             ls.pos = 0, ls.vel = 0, ls.dragging = 0;
           } else if (*pg && strcmp(pg, page)) {
+            if (strcmp(page, "settings") && strcmp(page, "logs")) snprintf(back_page, sizeof back_page, "%s", page);
             snprintf(page, sizeof page, "%s", pg);
             pthread_mutex_lock(&mu);
             snprintf(want, sizeof want, "%s", page);

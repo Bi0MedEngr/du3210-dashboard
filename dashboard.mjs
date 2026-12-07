@@ -646,6 +646,8 @@ export function tapTargets(v = 1) {
     musicButtons().forEach(([act, cx, cy, r]) => rows.push([cx - r - 8, cy - r - 8, 2 * r + 16, 2 * r + 16, `act:${act}`, "music"]));
   }
   if (v >= 2) {
+    // v6: on Settings and Logs the cog closes them ("back": the page Settings was opened from).
+    if (v >= 6) ["settings", "logs"].forEach((on) => rows.push([W - 100, 0, 100, 100, "back", on]));
     rows.push([W - 100, 0, 100, 100, "settings"]);
     settingsTabs().forEach((t) => ["settings", "logs"].forEach((on) => rows.push([t.x, t.y, t.w, t.h, t.id, on])));
     if (v >= 3) rows.push(["!", "refresh", "logs", 10]);
