@@ -26,7 +26,7 @@ import gothicR from "../../fonts/UnifrakturMaguntia-Regular.ttf";
 import gothicB from "../../fonts/UnifrakturMaguntia-Bold.ttf";
 import neonR from "../../fonts/Monoton-Regular.ttf";
 import neonB from "../../fonts/Monoton-Bold.ttf";
-import { renderSVG, ALL_PAGES, FONTS, tapTargets, RADAR, radarLabelsSVG, LIST, LIST_COLORS, listTileSVG, trackRows, playlistTileRows, NP, NP_COLORS, digitCells, digitsSVG, launchTiles, LAUNCH_MAX, LAUNCH } from "../../dashboard.mjs";
+import { renderSVG, ALL_PAGES, FONTS, tapTargets, RADAR, radarLabelsSVG, LIST, LIST_COLORS, listTileSVG, trackRows, playlistTileRows, NP, NP_COLORS, digitCells, digitsSVG, launchTiles, LAUNCH_MAX, LAUNCH, LAUNCH_ICON_IDS } from "../../dashboard.mjs";
 import { resolveConfig, getWeather, buildData, SAMPLE, buildClaude, radarCapsUrl, radarFrameUrl, radarTimes, radarLabel, RADAR_TIME } from "../../data.mjs";
 import radarBasePng from "../assets/radar_base.png";
 import RADAR_AREA from "../assets/radar_area.json";
@@ -88,7 +88,6 @@ const keyOk = (url, env) => !env.DASH_KEY || same(url.searchParams.get("key") ||
 // every minute; the page shows the buttons, and /layout.txt (v5) gives the device the tiles
 // ("launch:ID") and where to send taps ("! launch IP PORT"). The device talks to the Mac directly.
 const K_LAUNCH = "launch:cfg";
-const LAUNCH_ICON_IDS = ["app", "folder", "link", "terminal", "moon", "mic", "lock", "power", "bolt", "play", "home", "star", "mail", "code", "camera", "sparkle", "grid", "timer"];
 async function launchRegister(request, url, env) {
   const text = (b, status = 200) => new Response(b + "\n", { status, headers: { "content-type": "text/plain" } });
   if (request.method !== "POST") return text("POST only", 405);

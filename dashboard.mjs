@@ -392,13 +392,16 @@ const LAUNCH_ICONS = {
   grid: `${[22, 50, 78].flatMap((y) => [22, 50, 78].map((x) => `<circle cx="${x}" cy="${y}" r="7" fill="#fff" stroke="none"/>`)).join("")}`,
   timer: `<circle cx="50" cy="56" r="30"/><path d="M50 56 V38"/><line x1="42" y1="14" x2="58" y2="14"/><line x1="50" y1="14" x2="50" y2="26"/><line x1="76" y1="28" x2="82" y2="22"/>`,
   sparkle: `<path d="M50 12 C53 38 62 47 88 50 C62 53 53 62 50 88 C47 62 38 53 12 50 C38 47 47 38 50 12 Z"/>`,
+  minimize: `<rect x="16" y="12" width="68" height="44" rx="7"/><line x1="16" y1="24" x2="84" y2="24"/><path d="M50 62 V80"/><path d="M40 71 L50 81 L60 71"/><line x1="24" y1="89" x2="76" y2="89"/>`,
 };
+export const LAUNCH_ICON_IDS = Object.keys(LAUNCH_ICONS);
 // iOS-style default colors per icon (a button's "color" overrides): [top, bottom] of the gradient.
 const LAUNCH_COLORS = {
   app: ["#8e9bb3", "#5f6b82"], folder: ["#5ac8fa", "#1a8fe3"], link: ["#4cd9c0", "#11a58c"], terminal: ["#4a4f5c", "#22252d"],
   moon: ["#8f7cff", "#5a43e0"], mic: ["#ff6b6b", "#e0313d"], lock: ["#9aa3b5", "#646d80"], power: ["#ff7a59", "#e8452c"],
   bolt: ["#ffd35a", "#f5a300"], play: ["#5fe38a", "#20b455"], home: ["#ffb057", "#f2811d"], star: ["#ffd84d", "#f2b400"],
   mail: ["#5aa9ff", "#1f6fe8"], code: ["#c07bff", "#8a3ee8"], camera: ["#a2a9b8", "#6b7385"], sparkle: ["#ef9a78", "#cf6a45"], grid: ["#ff7eb3", "#7a5cff"], timer: ["#6ee0ff", "#2b7cff"],
+  minimize: ["#7fe0d0", "#2a9d8f"],
 };
 const shade = (hex, f) => "#" + [1, 3, 5].map((i) => Math.round(Math.max(0, Math.min(255, parseInt(hex.slice(i, i + 2), 16) * f))).toString(16).padStart(2, "0")).join("");
 function launchIcon(b, x, y, s, dim) {
