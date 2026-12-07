@@ -501,6 +501,28 @@ function tabsSVG(active) {
   }).join("")}</g>`;
 }
 
+// The log box. Clients that scroll (v11+, "&lines=1") draw the lines themselves from a
+// glyph sheet of JetBrains Mono (one cell per character: 15 px text is exactly 9 px wide)
+// and /logs.txt; older ones get the lines drawn into the page.
+export const LOGBOX = { x: RAIL_W + 44, y: 246, w: W - 44 - (RAIL_W + 44), h: H - 8 - 246, rowh: 19, cw: 9, ch: 19, base: 14, timeCols: 13 };
+export const GLYPHS = Array.from({ length: 95 }, (_, i) => String.fromCharCode(32 + i)).join("") + "\u2026";  // index 95: ellipsis (sent as 0x7f)
+export function glyphSheetSVG() {
+  const L = LOGBOX;
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${GLYPHS.length * L.cw}" height="${L.ch}"><rect width="100%" height="100%" fill="#000"/>
+    <g font-family="${fontStack("mono")}" font-size="15" fill="#fff">${[...GLYPHS].map((c, i) => (c === " " ? "" : `<text x="${i * L.cw}" y="${L.base}">${esc(c)}</text>`)).join("")}</g></svg>`;
+}
+export const LOG_COLORS = () => [C.ink, LOG_DOT.bad, C.accent, C.faint, C.cardEdge];  // ink, bad, info, time, scrollbar
+// /logs.txt lines: "K TEXT", TEXT = time (timeCols wide) + message, printable ASCII, cut to fit.
+export function logLinesTxt(logs) {
+  const L = LOGBOX, cols = Math.floor((L.w - 14) / L.cw);
+  const kinds = { "": 0, bad: 1, info: 2 };
+  return logs.lines.map((l) => {
+    let t = (l.time.padStart(11) + "  " + l.text).replace(/[^\x20-\x7e]/g, "?");
+    if (t.length > cols) t = t.slice(0, cols - 1) + "\x7f";
+    return `${kinds[l.kind] ?? 0} ${t}`;
+  }).join("\n");
+}
+
 // Logs: connection lights, then the mirror's log, newest first (see buildLogs in data.mjs).
 const clip = (t, max) => (t.length > max ? t.slice(0, max - 1) + "\u2026" : t);  // monospace: 0.6 em a character
 const LOG_DOT = { ok: "#4cd97b", warn: "#ffc83d", bad: "#ff5a5a", off: "#5d6a80" };
@@ -514,17 +536,17 @@ function pageLogs(d) {
       <text x="${x + 44}" y="${y + 24}" font-size="18" font-weight="700" fill="${C.ink}">${esc(fit(c.name, 18, cw - 60))}</text>
       <text x="${x + 44}" y="${y + 45}" font-size="15" fill="${C.sub}">${esc(fit(c.detail, 15, cw - 56))}</text>`;
   }).join("");
-  const rowsY = 84 + Math.ceil(g.status.length / per) * (ch + 10);
-  const lh = 19, top = rowsY + 46, n = Math.max(0, Math.floor((H - 14 - top) / lh) + 1);
+  const rowsY = 84 + 2 * (ch + 10);  // two rows of lights, always: LOGBOX starts below
+  const lh = LOGBOX.rowh, top = LOGBOX.y + LOGBOX.base, n = g.clientDraws ? 0 : Math.max(0, Math.floor((LOGBOX.y + LOGBOX.h - top) / lh) + 1);
   const col = { bad: LOG_DOT.bad, info: C.accent, "": C.ink };
   const lines = g.lines.slice(0, n).map((l, i) => {
     const y = top + i * lh;
-    return `<text x="${x0}" y="${y}" font-size="14.5" fill="${C.faint}">${esc(l.time.padStart(11))}</text>
-      <text x="${x0 + 118}" y="${y}" font-size="14.5" fill="${col[l.kind] || C.ink}">${esc(clip(l.text, Math.floor((wAll - 118) / (14.5 * 0.6))))}</text>`;
+    return `<text x="${x0}" y="${y}" font-size="15" fill="${C.faint}" xml:space="preserve">${esc(l.time.padStart(11))}</text>
+      <text x="${x0 + LOGBOX.cw * LOGBOX.timeCols}" y="${y}" font-size="15" fill="${col[l.kind] || C.ink}">${esc(clip(l.text, Math.floor((wAll - 14 - LOGBOX.cw * LOGBOX.timeCols) / LOGBOX.cw)))}</text>`;
   }).join("");
   return `<g font-family="${fontStack("inter")}">${chips}
     <text x="${x0}" y="${rowsY + 18}" font-size="16" fill="${C.faint}">${esc([g.device, g.touches ? `${g.touches} touches hidden` : "", "newest first"].filter(Boolean).join("  ·  "))}</text></g>
-    <g font-family="${fontStack("mono")}">${lines || `<text x="${x0}" y="${top}" font-size="16" fill="${C.faint}">Nothing logged yet.</text>`}</g>`;
+    <g font-family="${fontStack("mono")}">${g.clientDraws ? "" : lines || `<text x="${x0}" y="${top}" font-size="16" fill="${C.faint}">Nothing logged yet.</text>`}</g>`;
 }
 
 export const SETTINGS = { id: "settings", label: "Settings", render: (d) => tabsSVG("settings") + pageSettings(d), noScale: true, header: () => ({ left: "", right: "" }) };

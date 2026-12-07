@@ -26,7 +26,7 @@ import gothicR from "../../fonts/UnifrakturMaguntia-Regular.ttf";
 import gothicB from "../../fonts/UnifrakturMaguntia-Bold.ttf";
 import neonR from "../../fonts/Monoton-Regular.ttf";
 import neonB from "../../fonts/Monoton-Bold.ttf";
-import { renderSVG, ALL_PAGES, FONTS, tapTargets, RADAR, radarLabelsSVG, LIST, LIST_COLORS, listTileSVG, trackRows, playlistTileRows, NP, NP_COLORS, digitCells, digitsSVG, launchTiles, LAUNCH_MAX, LAUNCH, LAUNCH_ICON_IDS } from "../../dashboard.mjs";
+import { renderSVG, ALL_PAGES, FONTS, tapTargets, RADAR, radarLabelsSVG, LIST, LIST_COLORS, listTileSVG, trackRows, playlistTileRows, NP, NP_COLORS, digitCells, digitsSVG, launchTiles, LAUNCH_MAX, LAUNCH, LAUNCH_ICON_IDS, LOGBOX, glyphSheetSVG, LOG_COLORS, logLinesTxt } from "../../dashboard.mjs";
 import { resolveConfig, getWeather, buildData, SAMPLE, buildClaude, buildLogs, radarCapsUrl, radarFrameUrl, radarTimes, radarLabel, RADAR_TIME } from "../../data.mjs";
 import radarBasePng from "../assets/radar_base.png";
 import RADAR_AREA from "../assets/radar_area.json";
@@ -230,6 +230,22 @@ export default {
       return pngResponse(png, 3600);
     }
 
+    // Logs page, scrolled on the device: its glyph sheet, and the log as lines.
+    if (url.pathname === "/logs/glyphs.png") {
+      const hit = RENDERED.get("glyphs");
+      const png = hit ? hit.png : await renderPng(glyphSheetSVG(), ["mono"]);
+      if (!hit) RENDERED.set("glyphs", { at: Date.now(), png });
+      return pngResponse(png, 86400);
+    }
+    if (url.pathname === "/logs.txt") {
+      if (!keyOk(url, env)) return new Response("unauthorized\n", { status: 401 });
+      const body = request.method === "POST" ? (await request.text()).slice(-24576) : "";
+      const L = LOGBOX, hex = (c) => c.replace("#", "");
+      const logs = buildLogs(body, { tz: cfg.tz });
+      const head = `box ${L.x} ${L.y} ${L.w} ${L.h} ${L.rowh}\nglyphs /logs/glyphs.png ${L.cw} ${L.ch}\ncolors ${LOG_COLORS().map(hex).join(" ")}\nn ${logs.lines.length}\n`;
+      return new Response(head + logLinesTxt(logs) + "\n", { headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" } });
+    }
+
     let page = url.searchParams.get("page");
     if (!ALL_PAGES().some((p) => p.id === page)) page = ALL_PAGES()[0].id;
 
@@ -249,7 +265,7 @@ export default {
       (page === "launch" || logs) && authed ? launchConfig(env, page === "launch") : null,
       page === "music" && listMode === "playlists" && authed ? playlistRows(env, ctx).then((r) => !!r, () => false) : false,
       logs && authed ? nowPlaying(env).catch(() => ({ linked: true, error: "fetch" })) : null,
-      logs && authed && request.method === "POST" ? request.text().then((t) => t.slice(-16384), () => "") : "",
+      logs && authed && request.method === "POST" ? request.text().then((t) => t.slice(-24576), () => "") : "",
       logs ? radarFrameTimes().then((t) => t.length) : 0,
     ]);
     let data;
@@ -278,6 +294,7 @@ export default {
     data.launch = launch;
     if (logs) data.logs = authed ? buildLogs(logBody, { tz: cfg.tz, launch, music: logNow, claude, weatherOk: !!wx, radarFrames: radarN })
       : { status: [], lines: [], device: "Logs need the dashboard key." };
+    if (logs) data.logs.clientDraws = url.searchParams.get("lines") === "1";
     data.bright = url.searchParams.get("bright");
     if (page === "music") {
       data.listMode = listMode, data.playlistsOk = playlistsOk, data.clientProgress = url.searchParams.get("np") === "1";

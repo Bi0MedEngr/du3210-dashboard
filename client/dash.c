@@ -346,7 +346,7 @@ static uint8_t *http_get(const char *path, size_t *outlen) { return http_get_at(
 // ---------------------------------------------------------------- logs page
 // The Logs page (Settings > Logs) is drawn by the Worker from what the device POSTs:
 // "#now EPOCH", a few "#k value" status lines, then the tail of the log file.
-#define LOG_TAIL (12 << 10)
+#define LOG_TAIL (20 << 10)
 static size_t first_line(const char *path, const char *prefix, char *out, size_t cap) {
   FILE *f = fopen(path, "r");
   char line[256];
@@ -364,6 +364,8 @@ static size_t first_line(const char *path, const char *prefix, char *out, size_t
 
 static pthread_mutex_t mu;                 // defined below
 static char launch_host[48], launch_port[8];  // defined below (from the layout)
+
+static void logs_lines_fetch(const char *body, size_t bl);  // below
 
 static char *logs_body(size_t *outlen) {
   const char *log = getenv("DASH_LOG") ? getenv("DASH_LOG") : "/tmp/dash.log";
@@ -773,13 +775,14 @@ static int fetch_page(const char *name) {
   pthread_mutex_unlock(&mu);
   // radar=0: the client draws the radar map and frames itself (see radar_fetch).
   snprintf(path, sizeof path, "/?page=%s%s%s%s", name, strcmp(name, "radar") ? "" : "&radar=0",
-           strcmp(name, "music") ? "" : pls ? "&np=1&list=playlists" : "&np=1", q);
+           strcmp(name, "music") ? (strcmp(name, "logs") ? "" : "&lines=1") : pls ? "&np=1&list=playlists" : "&np=1", q);
   size_t n;
   uint8_t *png;
   if (!strcmp(name, "logs")) {
     size_t bl;
     char *body = logs_body(&bl);
     png = http_req(host, port, path, body, bl, &n, 15);
+    if (png) logs_lines_fetch(body, bl);
     free(body);
   } else {
     png = http_get(path, &n);
@@ -798,6 +801,109 @@ static int fetch_page(const char *name) {
 }
 
 static uint8_t *get_png(const char *path, int want_c, int *w, int *h);
+
+// ---------------------------------------------------------------- Logs page lines
+// The device draws the log itself so it can scroll: /logs.txt (POSTed the same body as the
+// page) gives the box, a glyph sheet (one 1-channel cell per printable ASCII character,
+// index 95 = ellipsis, sent as 0x7f) and the lines; the page PNG leaves the box empty.
+// Guarded by mu. While the log is scrolled or touched, new lines wait (hold).
+#define LOG_MAXN 400
+static struct {
+  int x, y, w, h, rowh, cw, ch, aw;
+  uint8_t col[5][3];  // ink, bad, info, time, scrollbar
+  uint8_t *glyphs;
+  char gpath[64];
+  int n, hold;
+  char *line[LOG_MAXN];
+  uint8_t kind[LOG_MAXN];
+  unsigned gen;
+} lg;
+
+static void hexcol(const char *h, uint8_t *c) {
+  unsigned v = (unsigned)strtoul(h, NULL, 16);
+  c[0] = v >> 16, c[1] = v >> 8, c[2] = v;
+}
+
+static void logs_lines_fetch(const char *body, size_t bl) {
+  size_t n;
+  char *r = (char *)http_req(host, port, "/logs.txt", body, bl, &n, 15);
+  if (!r) return;
+  r = realloc(r, n + 1), r[n] = 0;
+  int bx = 0, by = 0, bw = 0, bh = 0, rowh = 0, cw = 0, ch = 0, k = 0;
+  char gpath[64] = "", c[5][8] = {{0}};
+  char *line[LOG_MAXN];
+  uint8_t kind[LOG_MAXN];
+  char *save = NULL;
+  for (char *l = strtok_r(r, "\n", &save); l; l = strtok_r(NULL, "\n", &save)) {
+    if (sscanf(l, "box %d %d %d %d %d", &bx, &by, &bw, &bh, &rowh) == 5) continue;
+    if (sscanf(l, "glyphs %63s %d %d", gpath, &cw, &ch) == 3) continue;
+    if (sscanf(l, "colors %7s %7s %7s %7s %7s", c[0], c[1], c[2], c[3], c[4]) == 5) continue;
+    if (!strncmp(l, "n ", 2)) continue;
+    if (k < LOG_MAXN && l[0] >= '0' && l[0] <= '2' && l[1] == ' ') kind[k] = l[0] - '0', line[k++] = strdup(l + 2);
+  }
+  free(r);
+  uint8_t *gl = NULL;
+  int gw = 0, gh = 0;
+  pthread_mutex_lock(&mu);
+  int need_glyphs = !lg.glyphs || strcmp(gpath, lg.gpath);
+  pthread_mutex_unlock(&mu);
+  if (need_glyphs && *gpath && cw > 0 && ch > 0) {
+    gl = get_png(gpath, 1, &gw, &gh);
+    if (gl && (gh != ch || gw < 96 * cw)) logf_("log glyphs %dx%d, expected %dx%d", gw, gh, 96 * cw, ch), free(gl), gl = NULL;
+  }
+  pthread_mutex_lock(&mu);
+  if (gl) free(lg.glyphs), lg.glyphs = gl, lg.aw = gw, snprintf(lg.gpath, sizeof lg.gpath, "%s", gpath);
+  if (bw > 0 && bh > 0 && rowh > 0 && cw > 0 && !lg.hold) {
+    lg.x = bx, lg.y = by, lg.w = bw, lg.h = bh, lg.rowh = rowh, lg.cw = cw, lg.ch = ch;
+    for (int i = 0; i < 5; i++) hexcol(c[i], lg.col[i]);
+    for (int i = 0; i < lg.n; i++) free(lg.line[i]);
+    memcpy(lg.line, line, sizeof line[0] * k), memcpy(lg.kind, kind, k);
+    lg.n = k, lg.gen++;
+  } else {
+    for (int i = 0; i < k; i++) free(line[i]);
+  }
+  pthread_mutex_unlock(&mu);
+}
+
+// Draw the log at scroll offset `scroll` over the page's own pixels (call with mu held).
+static void logs_paint(const uint8_t *rgb, int pw, int scroll) {
+  if (!lg.w || !rgb) return;
+  for (int y = 0; y < lg.h; y++) {
+    const uint8_t *s = rgb + ((size_t)(lg.y + y) * pw + lg.x) * 3;
+    for (int x = 0; x < lg.w; x++, s += 3) plot(lg.x + x, lg.y + y, pack(s[0], s[1], s[2]));
+  }
+  if (!lg.glyphs || !lg.n) return;
+  int cols = (lg.w - 14) / lg.cw;
+  for (int i = scroll / lg.rowh; i < lg.n && i * lg.rowh - scroll < lg.h; i++) {
+    int ty = lg.y + i * lg.rowh - scroll + (lg.rowh - lg.ch) / 2;
+    const unsigned char *t = (const unsigned char *)lg.line[i];
+    for (int c = 0; t[c] && c < cols; c++) {
+      int g = t[c] == 0x7f ? 95 : t[c] >= 32 && t[c] < 127 ? t[c] - 32 : '?' - 32;
+      if (g == 0) continue;  // space
+      const uint8_t *col = lg.col[c < 13 ? 3 : lg.kind[i]];
+      for (int gy = 0; gy < lg.ch; gy++) {
+        int py = ty + gy;
+        if (py < lg.y || py >= lg.y + lg.h) continue;
+        const uint8_t *a = lg.glyphs + (size_t)gy * lg.aw + g * lg.cw;
+        for (int gx = 0; gx < lg.cw; gx++) {
+          if (!a[gx]) continue;
+          int px = lg.x + c * lg.cw + gx;
+          const uint8_t *b = rgb + ((size_t)py * pw + px) * 3;
+          unsigned al = a[gx];
+          plot(px, py, pack((uint8_t)((b[0] * (255 - al) + col[0] * al) / 255), (uint8_t)((b[1] * (255 - al) + col[1] * al) / 255),
+                            (uint8_t)((b[2] * (255 - al) + col[2] * al) / 255)));
+        }
+      }
+    }
+  }
+  int total = lg.n * lg.rowh;
+  if (total > lg.h) {  // scrollbar
+    int bh = lg.h * lg.h / total, track = lg.h - 12;
+    if (bh < 28) bh = 28;
+    int by = 6 + (int)((long long)(track - bh) * scroll / (total - lg.h));
+    fill(lg.x + lg.w - 6, lg.y + by, 4, bh, lg.col[4][0], lg.col[4][1], lg.col[4][2]);
+  }
+}
 
 // ---------------------------------------------------------------- playlist (Music page)
 // /music/list.txt gives the list's box on screen and the playlist; the rows come as
@@ -1490,7 +1596,7 @@ int main(int argc, char **argv) {
   if (pthread_create(&th, NULL, fetcher, NULL)) return logf_("pthread_create failed"), 1;
 
   char page[24] = "weather";
-  unsigned shown_gen = 0, shown_rgen = 0, shown_lgen = 0, shown_npgen = 0;
+  unsigned shown_gen = 0, shown_rgen = 0, shown_lgen = 0, shown_npgen = 0, shown_lggen = 0;
   int shown_np = -1;  // progress shown: seconds * 4096 + bar pixels
   int shown_lp = 0;   // launch tile flash state on screen
   // Launch tile drag: armed on touch-down over a tile; lifted after a 0.5 s hold.
@@ -1509,6 +1615,7 @@ int main(int argc, char **argv) {
     pthread_mutex_lock(&mu);
     page_t *p = page_slot(page);
     int on_radar = !strcmp(page, "radar"), on_music = !strcmp(page, "music"), on_launch = !strcmp(page, "launch");
+    int on_logs = !strcmp(page, "logs");
     int lmax = lst.n * lst.rowh - lst.h;
     if (lmax < 0) lmax = 0;
     if (on_music && lst.n) {
@@ -1541,9 +1648,23 @@ int main(int argc, char **argv) {
         pthread_cond_signal(&wake);
       }
       ls.frame_t = t;
+    } else if (on_logs && lg.n) {  // the log scrolls with the same finger physics
+      double dt = ls.frame_t ? t - ls.frame_t : 0;
+      if (dt > 0.1) dt = 0.1;
+      int gmax = lg.n * lg.rowh - lg.h;
+      if (gmax < 0) gmax = 0;
+      if (ls.vel && !ls.dragging) {
+        ls.pos += ls.vel * dt;
+        ls.vel *= exp(-dt * 3.0);
+        if (fabs(ls.vel) < 25 || ls.pos <= 0 || ls.pos >= gmax) ls.vel = 0;
+      }
+      if (ls.pos < 0) ls.pos = 0;
+      if (ls.pos > gmax) ls.pos = gmax;
+      ls.frame_t = t;
     } else {
       ls.frame_t = 0;
     }
+    lg.hold = on_logs && (ls.pos > 0.5 || ls.dragging || ls.vel);  // keep the lines still while read
     int moving = ls.dragging || ls.vel || ls.anim || scrub.active || dg.lifted;
     if (p->rgb && (need || (p->gen != shown_gen && !moving) || bad != shown_bad || (on_radar && rad.gen != shown_rgen))) {
       blit_rgb(p->rgb, p->w > LW ? LW : p->w, p->h > LH ? LH : p->h);
@@ -1552,6 +1673,7 @@ int main(int argc, char **argv) {
         radar_paint(rcur);
       }
       if (on_launch) lp_paint(p), shown_lp = lp.state;
+      if (on_logs) logs_paint(p->rgb, p->w, (int)ls.pos), ls.shown = (int)ls.pos, shown_lggen = lg.gen;
       if (on_music) {
         list_paint((int)ls.pos), ls.shown = (int)ls.pos, shown_lgen = lst.gen;
         np_paint(p, np_pos(t)), shown_np = -1, shown_npgen = lst.npgen;
@@ -1569,6 +1691,10 @@ int main(int argc, char **argv) {
       lp_paint(p);
       present();
       shown_lp = lp.state;
+    } else if (on_logs && p->rgb && ((int)ls.pos != ls.shown || lg.gen != shown_lggen)) {
+      logs_paint(p->rgb, p->w, (int)ls.pos);
+      present();
+      ls.shown = (int)ls.pos, shown_lggen = lg.gen;
     } else if (on_music && p->rgb) {
       int dirty = 0;
       if (lst.n && ((int)ls.pos != ls.shown || lst.gen != shown_lgen)) {
@@ -1612,6 +1738,7 @@ int main(int argc, char **argv) {
       }
     }
     int lx = lst.x, ly = lst.y, lw = lst.w, lh = lst.h, in_list = on_music && lst.n > 0;
+    if (on_logs) lx = lg.x, ly = lg.y, lw = lg.w, lh = lg.h, in_list = lg.n > 0;
     pthread_mutex_unlock(&mu);
 
     sd_check(sd);
@@ -1703,7 +1830,7 @@ int main(int argc, char **argv) {
           ls.armed = 0;
           pthread_mutex_lock(&mu);
           int row = ((int)ls.pos + y - lst.y) / lst.rowh;
-          if (pick && lst.n && *lst.pick && row >= 0 && row < lst.n) {
+          if (on_music && pick && lst.n && *lst.pick && row >= 0 && row < lst.n) {
             snprintf(pending_act, sizeof pending_act, "%s&i=%d", lst.pick, row);
             logf_("list pick %d (%s)", row, list_mode ? "playlist" : "track");
             if (list_mode) {  // a playlist: start it and go back to its tracks
@@ -1761,6 +1888,8 @@ int main(int argc, char **argv) {
               lst.np_prog = np_pos(tn), lst.np_at = tn, lst.np_playing = !lst.np_playing, lst.npgen++;
             pthread_cond_signal(&wake);
             pthread_mutex_unlock(&mu);
+          } else if (!strcmp(pg, "logs") && !strcmp(page, "logs")) {  // the Logs tab again: back to the newest
+            ls.pos = 0, ls.vel = 0, ls.dragging = 0;
           } else if (*pg && strcmp(pg, page)) {
             snprintf(page, sizeof page, "%s", pg);
             pthread_mutex_lock(&mu);
@@ -1770,6 +1899,7 @@ int main(int argc, char **argv) {
             pthread_mutex_unlock(&mu);
             need = 1, shown_rgen = 0;  // the stored copy goes up at once; a fresh one follows
             if (!strcmp(page, "music") && tn - ls.touched > 15) ls.cur = -2;  // back on Music: show the playing row
+            if (!strcmp(page, "logs")) ls.pos = 0, ls.vel = 0, ls.anim = 0, ls.dragging = 0, ls.shown = -1, ls.id[0] = 0;  // newest first; Music re-finds its row after
           }
         }
       }
