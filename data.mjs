@@ -170,3 +170,62 @@ export async function loadDashboardData(now, cfg, fetchImpl = fetch) {
     return { ...SAMPLE(now, cfg), _error: e.message };
   }
 }
+
+// ---- Logs page (Settings > Logs). The device POSTs "#key value" status lines and the tail
+// of its log ("HH:MM:SS message", on its own unset clock: GMT since boot); `ctx` is what the
+// Worker found out itself. Returns the display model for pageLogs().
+const LOG_BAD = /failed|bad response|error|timed out|refused|exceeded|decode failed|no route|unreachable/i;
+const LOG_INFO = /run: starting|layout:|settings|registered|installed|update/i;
+const LOG_TOUCH = /^(touch|tap) /;
+export function buildLogs(body, ctx) {
+  const now = ctx.now ?? Date.now(), tz = ctx.tz;
+  const meta = {}, raw = [];
+  for (const l of String(body || "").split(/\r?\n/)) {
+    const m = /^#(\w+) (.*)$/.exec(l);
+    if (m) meta[m[1]] = m[2].trim();
+    else if (/^\d\d:\d\d:\d\d /.test(l)) raw.push(l);
+  }
+  const devNow = Number(meta.now) || 0, devSod = devNow % 86400;
+  const clock = (ms) => new Intl.DateTimeFormat("en-US", { timeZone: tz, hour: "numeric", minute: "2-digit", second: "2-digit", hour12: true }).format(new Date(ms));
+  let touches = 0;
+  const lines = [];
+  for (const l of raw) {
+    const msg = l.slice(9);
+    if (LOG_TOUCH.test(msg)) { touches++; continue; }
+    const sod = +l.slice(0, 2) * 3600 + +l.slice(3, 5) * 60 + +l.slice(6, 8);
+    const at = devNow ? now - (((devSod - sod) % 86400 + 86400) % 86400) * 1000 : null;
+    // "http PATH: bad response (N bytes) HTTP/1.1 503" -> "weather page: Worker answered 503 ..."
+    const hf = /^http (\S+?): bad response.*HTTP\/1\.[01] (\d{3})/.exec(msg);
+    const what = hf && (/^\/\?page=(\w+)/.exec(hf[1]) ? `${/^\/\?page=(\w+)/.exec(hf[1])[1]} page` : hf[1].split("?")[0]);
+    const text = hf ? `${what}: Worker answered ${hf[2]}${hf[2] === "503" ? " (over its CPU limit)" : ""}` : msg;
+    lines.push({ at, time: at ? clock(at) : l.slice(0, 8), text, kind: LOG_BAD.test(msg) ? "bad" : LOG_INFO.test(msg) ? "info" : "" });
+  }
+  // Worker health from the device's side: page fetches that failed in the last 10 minutes.
+  const fails = lines.filter((l) => l.at && now - l.at < 600000 && /: Worker answered|^http \/|^connect:|^dns /.test(l.text));
+  const ago = (s) => (s < 90 ? `${Math.round(s)} s` : s < 5400 ? `${Math.round(s / 60)} min` : `${Math.round(s / 3600)} h`);
+  const st = [];
+  const sig = Number(meta.sig);
+  st.push(meta.sig ? { name: "Wi-Fi", state: sig >= -67 ? "ok" : sig >= -77 ? "warn" : "bad", detail: `${sig} dBm${meta.ip ? ` · ${meta.ip}` : ""}` }
+    : { name: "Wi-Fi", state: devNow ? "ok" : "off", detail: devNow ? "connected" : "no data from the mirror" });
+  st.push({ name: "Worker", state: !fails.length ? "ok" : fails.length <= 5 ? "warn" : "bad",
+    detail: !fails.length ? "no errors in 10 min" : `${fails.length} failed · last ${fails[fails.length - 1].time.replace(/:\d\d (?=[AP]M)/, " ")}` });
+  const L = ctx.launch, probe = (meta.mac || "").split(" ");  // "IP ok|fail MS"
+  if (L || meta.mac) {
+    const reach = probe[1] === "ok", seen = L && L.online;
+    st.push({ name: (L && L.name) || "Launch pad", state: reach && seen ? "ok" : reach || seen ? "warn" : "bad",
+      detail: reach ? `reachable · ${probe[2]} ms` : meta.mac ? `mirror can't reach ${probe[0]}` : seen ? `seen ${ago(L.age)} ago` : "offline" });
+  }
+  const m = ctx.music;
+  st.push({ name: "Spotify", state: !m || m.setup || !m.linked ? "off" : m.error ? "warn" : "ok",
+    detail: !m || m.setup ? "not set up" : !m.linked ? "not linked" : m.error ? `error ${m.error}` : m.idle ? "linked, idle" : m.playing ? "playing" : "paused" });
+  const c = ctx.claude;
+  st.push({ name: "Claude relay", state: !c ? "bad" : c.age > 900 ? "warn" : "ok", detail: !c ? "no data" : `updated ${ago(c.age)} ago` });
+  st.push({ name: "Weather", state: ctx.weatherOk ? "ok" : "bad", detail: ctx.weatherOk ? "Open-Meteo ok" : "Open-Meteo failed" });
+  st.push({ name: "Radar", state: ctx.radarFrames ? "ok" : "bad", detail: ctx.radarFrames ? `NOAA · ${ctx.radarFrames} frames` : "NOAA unavailable" });
+  const up = Number(meta.up);
+  const device = devNow ? [
+    meta.up ? `up ${up >= 86400 ? `${Math.floor(up / 86400)}d ` : ""}${Math.floor((up % 86400) / 3600)}h ${Math.floor((up % 3600) / 60)}m` : "",
+    meta.mem ? `${meta.mem} MB free` : "", meta.fw ? `firmware ${meta.fw}` : "",
+  ].filter(Boolean).join("  ·  ") : "This mirror's software doesn't send logs yet (needs the v11 firmware).";
+  return { status: st, device, touches, lines: lines.reverse() };
+}

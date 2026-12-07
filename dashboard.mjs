@@ -488,8 +488,48 @@ function brightnessRow(cur) {
         <text x="${b.x + 62}" y="${cy + 7}" font-size="20" font-weight="700" fill="${col}">${b.name}</text>`;
     }).join("")}</g>`;
 }
-export const SETTINGS = { id: "settings", label: "Settings", render: pageSettings, noScale: true, header: () => ({ left: "SETTINGS", right: "" }) };
-export const ALL_PAGES = () => [...PAGES, SETTINGS];
+// Settings has two tabs, drawn in the header row: Display (fonts, screen) and Logs.
+const TABS = [{ id: "settings", label: "Display" }, { id: "logs", label: "Logs" }];
+export function settingsTabs() {
+  return TABS.map((t, i) => ({ ...t, x: RAIL_W + 44 + i * 146, y: 22, w: 134, h: 46 }));
+}
+function tabsSVG(active) {
+  return `<g font-family="${fontStack("inter")}">${settingsTabs().map((t) => {
+    const on = t.id === active;
+    return `${rrect(t.x, t.y, t.w, t.h, 23, `fill="${on ? C.accentDim : "none"}" stroke="${on ? C.accent : C.cardEdge}" stroke-width="${on ? 2.5 : 1.5}"`)}
+      <text x="${t.x + t.w / 2}" y="${t.y + 30}" text-anchor="middle" font-size="19" font-weight="700" fill="${on ? C.accent : C.sub}" letter-spacing="1">${t.label.toUpperCase()}</text>`;
+  }).join("")}</g>`;
+}
+
+// Logs: connection lights, then the mirror's log, newest first (see buildLogs in data.mjs).
+const clip = (t, max) => (t.length > max ? t.slice(0, max - 1) + "\u2026" : t);  // monospace: 0.6 em a character
+const LOG_DOT = { ok: "#4cd97b", warn: "#ffc83d", bad: "#ff5a5a", off: "#5d6a80" };
+function pageLogs(d) {
+  const g = d.logs || { status: [], lines: [], device: "No log data." };
+  const x0 = RAIL_W + 44, wAll = W - 44 - x0, gap = 12, per = 4, cw = (wAll - gap * (per - 1)) / per, ch = 56;
+  const chips = g.status.map((c, i) => {
+    const x = x0 + (i % per) * (cw + gap), y = 84 + Math.floor(i / per) * (ch + 10);
+    return `${rrect(x, y, cw, ch, 14, `fill="${C.card}" stroke="${c.state === "bad" ? LOG_DOT.bad : C.cardEdge}" stroke-width="${c.state === "bad" ? 2 : 1.5}"`)}
+      <circle cx="${x + 24}" cy="${y + ch / 2}" r="8" fill="${LOG_DOT[c.state] || LOG_DOT.off}"/>
+      <text x="${x + 44}" y="${y + 24}" font-size="18" font-weight="700" fill="${C.ink}">${esc(fit(c.name, 18, cw - 60))}</text>
+      <text x="${x + 44}" y="${y + 45}" font-size="15" fill="${C.sub}">${esc(fit(c.detail, 15, cw - 56))}</text>`;
+  }).join("");
+  const rowsY = 84 + Math.ceil(g.status.length / per) * (ch + 10);
+  const lh = 19, top = rowsY + 46, n = Math.max(0, Math.floor((H - 14 - top) / lh) + 1);
+  const col = { bad: LOG_DOT.bad, info: C.accent, "": C.ink };
+  const lines = g.lines.slice(0, n).map((l, i) => {
+    const y = top + i * lh;
+    return `<text x="${x0}" y="${y}" font-size="14.5" fill="${C.faint}">${esc(l.time.padStart(11))}</text>
+      <text x="${x0 + 118}" y="${y}" font-size="14.5" fill="${col[l.kind] || C.ink}">${esc(clip(l.text, Math.floor((wAll - 118) / (14.5 * 0.6))))}</text>`;
+  }).join("");
+  return `<g font-family="${fontStack("inter")}">${chips}
+    <text x="${x0}" y="${rowsY + 18}" font-size="16" fill="${C.faint}">${esc([g.device, g.touches ? `${g.touches} touches hidden` : "", "newest first"].filter(Boolean).join("  ·  "))}</text></g>
+    <g font-family="${fontStack("mono")}">${lines || `<text x="${x0}" y="${top}" font-size="16" fill="${C.faint}">Nothing logged yet.</text>`}</g>`;
+}
+
+export const SETTINGS = { id: "settings", label: "Settings", render: (d) => tabsSVG("settings") + pageSettings(d), noScale: true, header: () => ({ left: "", right: "" }) };
+export const LOGS = { id: "logs", label: "Logs", render: (d) => tabsSVG("logs") + pageLogs(d), noScale: true, header: () => ({ left: "", right: "" }) };
+export const ALL_PAGES = () => [...PAGES, SETTINGS, LOGS];
 
 // Top-right cog that opens Settings (tap target in tapTargets).
 const COG = { cx: W - 40, cy: 42, r: 17 };
@@ -585,6 +625,8 @@ export function tapTargets(v = 1) {
   }
   if (v >= 2) {
     rows.push([W - 100, 0, 100, 100, "settings"]);
+    settingsTabs().forEach((t) => ["settings", "logs"].forEach((on) => rows.push([t.x, t.y, t.w, t.h, t.id, on])));
+    if (v >= 3) rows.push(["!", "refresh", "logs", 10]);
     settingsCards().forEach((c) => rows.push([c.x, c.y, c.w, c.h, `set:font=${c.font.id}`, "settings"]));
     if (v >= 4) {  // v4: brightness and the list header (older clients would take them for pages)
       brightButtons().forEach((b) => rows.push([b.x, b.y, b.w, b.h, `set:bright=${b.pct}`, "settings"]));
@@ -637,7 +679,7 @@ export function renderSVG(d, opts = {}) {
   <rect width="${W}" height="${H}" fill="url(#bg)"/>
   ${sc(`<text x="${a.x + 44}" y="58" font-size="25" font-weight="700" fill="${C.sub}" letter-spacing="2">${esc(hdr.left)}</text>
   <text x="${W - 84}" y="58" text-anchor="end" font-size="21" fill="${C.faint}">${esc(hdr.right)}</text>`)}
-  ${opts.cog === false ? "" : cog(active === "settings")}
+  ${opts.cog === false ? "" : cog(active === "settings" || active === "logs")}
   ${page.noScale ? page.render(d, a) : sc(page.render(d, a))}
   ${sc(rail(active, d.claude))}
 </svg>`;

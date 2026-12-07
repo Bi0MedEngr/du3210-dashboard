@@ -21,6 +21,8 @@
 #include <netdb.h>
 #include <poll.h>
 #include <pthread.h>
+#include <ifaddrs.h>
+#include <arpa/inet.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -269,7 +271,8 @@ static int parse_url(const char *u) {
 static char key_q[80];  // "&key=..." from DASH_KEY, or empty
 
 // GET path from h:pt (timeout in s); returns body (malloc'd) and its length, or NULL.
-static uint8_t *http_get_at(const char *h, const char *pt, const char *path, size_t *outlen, int timeout) {
+// GET, or POST when body is given (text/plain).
+static uint8_t *http_req(const char *h, const char *pt, const char *path, const char *body, size_t bodylen, size_t *outlen, int timeout) {
   struct addrinfo hints = {.ai_family = AF_INET, .ai_socktype = SOCK_STREAM}, *ai = NULL;
   int e = getaddrinfo(h, pt, &hints, &ai);
   if (e) return logf_("dns %s: %s", h, gai_strerror(e)), NULL;
@@ -284,14 +287,16 @@ static uint8_t *http_get_at(const char *h, const char *pt, const char *path, siz
     return NULL;
   }
   freeaddrinfo(ai);
-  char req[1024];
+  char req[1024], extra[96] = "";
   // The key goes on Worker pages and actions, not on the radar frames (shared edge cache).
   int keyed = *key_q && strncmp(path, "/radar/", 7);
+  if (body) snprintf(extra, sizeof extra, "Content-Type: text/plain\r\nContent-Length: %zu\r\n", bodylen);
   int n = snprintf(req, sizeof req,
-                   "GET %s%s%s HTTP/1.0\r\nHost: %s\r\nUser-Agent: du3210-dash/1\r\nAccept: */*\r\nConnection: close\r\n\r\n",
-                   path, keyed ? (strchr(path, '?') ? "" : "?") : "", keyed ? (strchr(path, '?') ? key_q : key_q + 1) : "", h);
+                   "%s %s%s%s HTTP/1.0\r\nHost: %s\r\nUser-Agent: du3210-dash/1\r\nAccept: */*\r\n%sConnection: close\r\n\r\n",
+                   body ? "POST" : "GET", path, keyed ? (strchr(path, '?') ? "" : "?") : "", keyed ? (strchr(path, '?') ? key_q : key_q + 1) : "", h, extra);
   if (n >= (int)sizeof req) return logf_("path too long"), close(s), NULL;
   if (write(s, req, n) != n) return logf_("send failed"), close(s), NULL;
+  if (body && bodylen && write(s, body, bodylen) != (ssize_t)bodylen) return logf_("send failed"), close(s), NULL;
   size_t cap = 256 << 10, len = 0;
   uint8_t *buf = malloc(cap);
   for (;;) {
@@ -333,7 +338,83 @@ static uint8_t *http_get_at(const char *h, const char *pt, const char *path, siz
   return buf;
 }
 
+static uint8_t *http_get_at(const char *h, const char *pt, const char *path, size_t *outlen, int timeout) {
+  return http_req(h, pt, path, NULL, 0, outlen, timeout);
+}
 static uint8_t *http_get(const char *path, size_t *outlen) { return http_get_at(host, port, path, outlen, 15); }
+
+// ---------------------------------------------------------------- logs page
+// The Logs page (Settings > Logs) is drawn by the Worker from what the device POSTs:
+// "#now EPOCH", a few "#k value" status lines, then the tail of the log file.
+#define LOG_TAIL (12 << 10)
+static size_t first_line(const char *path, const char *prefix, char *out, size_t cap) {
+  FILE *f = fopen(path, "r");
+  char line[256];
+  size_t n = 0;
+  out[0] = 0;
+  while (f && fgets(line, sizeof line, f))
+    if (!prefix || !strncmp(line, prefix, strlen(prefix))) {
+      line[strcspn(line, "\n")] = 0;
+      n = snprintf(out, cap, "%s", line + (prefix ? strlen(prefix) : 0));
+      break;
+    }
+  if (f) fclose(f);
+  return n;
+}
+
+static pthread_mutex_t mu;                 // defined below
+static char launch_host[48], launch_port[8];  // defined below (from the layout)
+
+static char *logs_body(size_t *outlen) {
+  const char *log = getenv("DASH_LOG") ? getenv("DASH_LOG") : "/tmp/dash.log";
+  char *b = malloc(LOG_TAIL + 1024), v[128];
+  size_t n = snprintf(b, 1024, "#now %ld\n", (long)time(NULL));
+  if (first_line("/etc/img_config.cfg", "version=", v, sizeof v)) n += snprintf(b + n, 1024 - n, "#fw %s\n", v);
+  if (first_line("/proc/uptime", NULL, v, sizeof v)) n += snprintf(b + n, 1024 - n, "#up %ld\n", atol(v));
+  if (first_line("/proc/meminfo", "MemAvailable:", v, sizeof v)) n += snprintf(b + n, 1024 - n, "#mem %ld\n", atol(v) / 1024);
+  FILE *w = popen("wpa_cli -i wlan0 signal_poll 2>/dev/null", "r");  // "RSSI=-56" among others
+  char line[128];
+  while (w && fgets(line, sizeof line, w))
+    if (!strncmp(line, "RSSI=", 5)) n += snprintf(b + n, 1024 - n, "#sig %d\n", atoi(line + 5));
+  if (w) pclose(w);
+  struct ifaddrs *ifs = NULL;
+  if (getifaddrs(&ifs) == 0) {
+    for (struct ifaddrs *i = ifs; i; i = i->ifa_next)
+      if (i->ifa_addr && i->ifa_addr->sa_family == AF_INET && !strcmp(i->ifa_name, "wlan0")) {
+        n += snprintf(b + n, 1024 - n, "#ip %s\n", inet_ntoa(((struct sockaddr_in *)i->ifa_addr)->sin_addr));
+        break;
+      }
+    freeifaddrs(ifs);
+  }
+  char lh[48], lpt[8];  // the launch pad Mac: is its helper answering from here?
+  pthread_mutex_lock(&mu);
+  snprintf(lh, sizeof lh, "%s", launch_host), snprintf(lpt, sizeof lpt, "%s", launch_port);
+  pthread_mutex_unlock(&mu);
+  if (*lh) {
+    size_t pn;
+    double t0 = now_s();
+    uint8_t *r = http_get_at(lh, lpt, "/ping", &pn, 2);
+    n += snprintf(b + n, 1024 - n, "#mac %s %s %d\n", lh, r ? "ok" : "fail", (int)((now_s() - t0) * 1000));
+    free(r);
+  }
+  FILE *f = fopen(log, "r");
+  if (f) {
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f), from = sz > LOG_TAIL ? sz - LOG_TAIL : 0;
+    fseek(f, from, SEEK_SET);
+    size_t r = fread(b + n, 1, LOG_TAIL, f);
+    fclose(f);
+    if (from) {  // drop the partial first line
+      char *nl = memchr(b + n, '\n', r);
+      size_t cut = nl ? (size_t)(nl + 1 - (b + n)) : r;
+      memmove(b + n, b + n + cut, r - cut);
+      r -= cut;
+    }
+    n += r;
+  }
+  *outlen = n;
+  return b;
+}
 
 // ---------------------------------------------------------------- tap layout
 #define MAXT 96
@@ -694,7 +775,15 @@ static int fetch_page(const char *name) {
   snprintf(path, sizeof path, "/?page=%s%s%s%s", name, strcmp(name, "radar") ? "" : "&radar=0",
            strcmp(name, "music") ? "" : pls ? "&np=1&list=playlists" : "&np=1", q);
   size_t n;
-  uint8_t *png = http_get(path, &n);
+  uint8_t *png;
+  if (!strcmp(name, "logs")) {
+    size_t bl;
+    char *body = logs_body(&bl);
+    png = http_req(host, port, path, body, bl, &n, 15);
+    free(body);
+  } else {
+    png = http_get(path, &n);
+  }
   if (!png) return -1;
   int w, h, c;
   uint8_t *rgb = stbi_load_from_memory(png, (int)n, &w, &h, &c, 3);
@@ -1247,6 +1336,7 @@ static void *fetcher(void *arg) {
       else if (t >= prefetch_at) {
         for (int i = 0; i < ntaps && !*other; i++) {
           if (strchr(taps[i].page, ':')) continue;  // an action (set:, act:, launch:...), not a page
+          if (!strcmp(taps[i].page, "logs")) continue;  // only worth fetching while it is on screen
           page_t *q = page_slot(taps[i].page);
           if (strcmp(q->name, cur) && t >= q->retry && (!q->rgb || t - q->at >= 60)) snprintf(other, sizeof other, "%s", q->name);
         }

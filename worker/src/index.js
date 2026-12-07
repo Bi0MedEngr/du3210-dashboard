@@ -27,7 +27,7 @@ import gothicB from "../../fonts/UnifrakturMaguntia-Bold.ttf";
 import neonR from "../../fonts/Monoton-Regular.ttf";
 import neonB from "../../fonts/Monoton-Bold.ttf";
 import { renderSVG, ALL_PAGES, FONTS, tapTargets, RADAR, radarLabelsSVG, LIST, LIST_COLORS, listTileSVG, trackRows, playlistTileRows, NP, NP_COLORS, digitCells, digitsSVG, launchTiles, LAUNCH_MAX, LAUNCH, LAUNCH_ICON_IDS } from "../../dashboard.mjs";
-import { resolveConfig, getWeather, buildData, SAMPLE, buildClaude, radarCapsUrl, radarFrameUrl, radarTimes, radarLabel, RADAR_TIME } from "../../data.mjs";
+import { resolveConfig, getWeather, buildData, SAMPLE, buildClaude, buildLogs, radarCapsUrl, radarFrameUrl, radarTimes, radarLabel, RADAR_TIME } from "../../data.mjs";
 import radarBasePng from "../assets/radar_base.png";
 import RADAR_AREA from "../assets/radar_area.json";
 import { spotifyRoute, nowPlaying, playingList, listTracks, playlistRows, playlistsList, playerState, npLine } from "./spotify.js";
@@ -234,19 +234,23 @@ export default {
     if (!ALL_PAGES().some((p) => p.id === page)) page = ALL_PAGES()[0].id;
 
     const cacheKey = `${url.search}|${keyOk(url, env)}`;
-    const hit = RENDERED.get(cacheKey);
+    const hit = page === "logs" ? null : RENDERED.get(cacheKey);  // the log changes with every POST
     if (hit && Date.now() - hit.at < (page === "music" ? 3000 : RENDER_TTL_MS)) return pngResponse(hit.png);
 
     // The slow parts (weather, Claude usage, Spotify) run side by side.
     const authed = keyOk(url, env);
     const listMode = url.searchParams.get("list") === "playlists" ? "playlists" : "tracks";
     const T = {}, t0 = Date.now(), timed = (k, p) => Promise.resolve(p).then((v) => ((T[k] = Date.now() - t0), v));
-    const [wx, claude, music, launch, playlistsOk] = await Promise.all([
+    const logs = page === "logs";
+    const [wx, claude, music, launch, playlistsOk, logNow, logBody, radarN] = await Promise.all([
       timed("wx", cachedWeather(cfg).catch(() => null)),
       timed("claude", authed ? claudeUsage(env, cfg) : null),
       timed("music", page === "music" ? musicData(env, authed) : null),
-      page === "launch" && authed ? launchConfig(env, true) : null,
+      (page === "launch" || logs) && authed ? launchConfig(env, page === "launch") : null,
       page === "music" && listMode === "playlists" && authed ? playlistRows(env, ctx).then((r) => !!r, () => false) : false,
+      logs && authed ? nowPlaying(env).catch(() => ({ linked: true, error: "fetch" })) : null,
+      logs && authed && request.method === "POST" ? request.text().then((t) => t.slice(-16384), () => "") : "",
+      logs ? radarFrameTimes().then((t) => t.length) : 0,
     ]);
     let data;
     try {
@@ -272,6 +276,8 @@ export default {
 
     data.claude = claude;
     data.launch = launch;
+    if (logs) data.logs = authed ? buildLogs(logBody, { tz: cfg.tz, launch, music: logNow, claude, weatherOk: !!wx, radarFrames: radarN })
+      : { status: [], lines: [], device: "Logs need the dashboard key." };
     data.bright = url.searchParams.get("bright");
     if (page === "music") {
       data.listMode = listMode, data.playlistsOk = playlistsOk, data.clientProgress = url.searchParams.get("np") === "1";
@@ -280,10 +286,10 @@ export default {
 
     data.fontId = font;
     const t1 = Date.now();
-    const png = await renderPng(renderSVG(data, { page, font }), page === "settings" ? FONTS.map((f) => f.id) : [font]);
+    const png = await renderPng(renderSVG(data, { page, font }), page === "settings" ? FONTS.map((f) => f.id) : logs ? [font, "inter", "mono"] : [font]);
     T.render = Date.now() - t1;
     if (RENDERED.size > 50) RENDERED.clear();
-    RENDERED.set(cacheKey, { at: Date.now(), png });
+    if (!logs) RENDERED.set(cacheKey, { at: Date.now(), png });
     const res = pngResponse(png);
     res.headers.set("server-timing", Object.entries(T).map(([k, v]) => `${k};dur=${v}`).join(", "));
     return res;
