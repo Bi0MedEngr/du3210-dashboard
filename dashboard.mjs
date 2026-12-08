@@ -168,7 +168,7 @@ function pageHourly(d, a) {
       ${icon(ic, cx - 24, 146, 48)}
       <text x="${cx}" y="${barY - 14}" text-anchor="middle" font-size="30" font-weight="800" fill="${C.ink}">${h.temp}°</text>
       ${rrect(cx - 16, barY, 32, barH, 12, `fill="${i === 0 ? C.accent : C.accentDim}"`)}
-      ${h.pop > 5 ? `<text x="${cx}" y="${botBase + 32}" text-anchor="middle" font-size="22" fill="${C.cool}">${h.pop}%</text>` : ""}
+      <text x="${cx}" y="${botBase + 32}" text-anchor="middle" font-size="22" fill="${h.pop > 5 ? C.cool : C.faint}">${h.pop || 0}%</text>
     </g>`;
   }).join("");
   return `
@@ -614,10 +614,47 @@ export const PAGES = [
   { id: "hourly", label: "Hourly", nav: "hourly", render: pageHourly },
   { id: "radar", label: "Radar", nav: "radar", render: pageRadar, header: () => ({ left: "", right: "" }) },
   { id: "clock", label: "Clock", nav: "clock", render: pageClock },
-  { id: "launch", label: "Launch", nav: "launch", render: pageLaunch, header: (d) => ({ left: "LAUNCH PAD", right: d.launch ? `${d.launch.name} \u00b7 ${d.launch.online ? "online" : `offline, seen ${ago(d.launch.age)}`}` : "" }) },
+  { id: "launch", label: "Launch", nav: "launch", render: pageLaunch, header: (d) => ({ left: "LAUNCH PAD", right: !d.launch ? "" : d.launch.online ? `${d.launch.name} \u00b7 online` : `${d.np ? "" : `${d.launch.name} \u00b7 `}offline, seen ${ago(d.launch.age)}` }) },
   { id: "music", label: "Music", nav: "music", render: pageMusic, header: (d) => ({ left: "NOW PLAYING", right: d.music && d.music.device ? `on ${d.music.device}` : "" }) },
   { id: "claude", label: "Claude", nav: "claude", render: pageClaude, header: (d) => ({ left: "CLAUDE CODE USAGE", right: d.claude && !d.claude.sample ? `updated ${ago(d.claude.age)}` : "" }) },
 ];
+
+// ---- now-playing strip: a small Spotify player in the header gap of the everyday pages.
+// Fixed boxes (the tap rows can't follow the font), sized for the widest header fonts;
+// the text is clipped to the pill. Tapping the text opens the Music page.
+export const STRIP_PAGES = ["weather", "hourly", "clock", "launch", "claude"];
+export const STRIP = { x: 680, y: 22, w: 570, h: 54 };
+const STRIP_TX = STRIP.x + 168;
+export function stripButtons() {
+  const cy = STRIP.y + STRIP.h / 2;
+  return [["prev", STRIP.x + 34, cy], ["toggle", STRIP.x + 84, cy], ["next", STRIP.x + 134, cy]];
+}
+// Tap rows: one per button and the text, on each strip page (rows "x y w h target page").
+export function stripTargets() {
+  const S = STRIP, y = S.y - 12, h = S.h + 24;
+  return STRIP_PAGES.flatMap((pg) => [
+    ...stripButtons().map(([act, cx]) => [cx - 25, y, 50, h, `act:${act}`, pg]),
+    [STRIP_TX - 8, y, S.x + S.w - STRIP_TX + 8, h, "music", pg],
+  ]);
+}
+function nowStrip(np) {
+  const S = STRIP, cy = S.y + S.h / 2, tw = S.x + S.w - 18 - STRIP_TX;
+  const glyph = (act, cx) => act === "toggle"
+    ? `<circle cx="${cx}" cy="${cy}" r="19" fill="${C.accent}"/><g fill="${C.bg0}">${np.playing
+        ? `<rect x="${cx - 7}" y="${cy - 9}" width="5" height="18" rx="1.5"/><rect x="${cx + 2}" y="${cy - 9}" width="5" height="18" rx="1.5"/>`
+        : `<path d="M${cx - 5} ${cy - 10} L${cx + 10} ${cy} L${cx - 5} ${cy + 10} Z"/>`}</g>`
+    : act === "next"
+      ? `<g fill="${C.sub}"><path d="M${cx - 9} ${cy - 9} L${cx + 3} ${cy} L${cx - 9} ${cy + 9} Z"/><rect x="${cx + 4}" y="${cy - 9}" width="4" height="18" rx="1"/></g>`
+      : `<g fill="${C.sub}"><path d="M${cx + 9} ${cy - 9} L${cx - 3} ${cy} L${cx + 9} ${cy + 9} Z"/><rect x="${cx - 8}" y="${cy - 9}" width="4" height="18" rx="1"/></g>`;
+  const max = Math.floor(tw / (20 * 0.52)), track = fit(np.track, 20, tw);
+  const room = max - track.length - 3, artist = np.artist && room >= 6 ? fit(np.artist, 20, room * 20 * 0.52) : "";
+  return `<g>
+    ${rrect(S.x, S.y, S.w, S.h, S.h / 2, `fill="${C.card}" fill-opacity="0.7" stroke="${C.cardEdge}" stroke-width="1.5"`)}
+    ${stripButtons().map(([act, cx]) => glyph(act, cx)).join("")}
+    <clipPath id="npclip"><rect x="${STRIP_TX}" y="${S.y}" width="${tw}" height="${S.h}"/></clipPath>
+    <text x="${STRIP_TX}" y="${cy + 7}" font-size="20" clip-path="url(#npclip)"><tspan font-weight="600" fill="${C.ink}">${esc(track)}</tspan>${artist ? `<tspan fill="${C.sub}">  \u00b7  ${esc(artist)}</tspan>` : ""}</text>
+  </g>`;
+}
 
 // Compact 5h/7d usage rings for the top of the rail, shown on every page.
 function miniGauge(c, cy) {
@@ -703,13 +740,16 @@ export function renderSVG(d, opts = {}) {
   const page = pages.find((p) => p.id === active);
   const a = { x: RAIL_W, y: 0, w: W - RAIL_W, h: H };
   const hdr = page.header ? page.header(d) : { left: d.place.toUpperCase(), right: `updated ${d.updated}` };
+  const strip = !!d.np && STRIP_PAGES.includes(active);  // the right header text then stays right of the strip
   const k = fontById(opts.font).scale || 1;
   const sc = (svg) => (k === 1 ? svg : svg.replace(/font-size="([\d.]+)"/g, (_, n) => `font-size="${Math.round(n * k * 10) / 10}"`));
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" font-family="${fontStack(opts.font)}">
   <defs><linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${C.bg1}"/><stop offset="1" stop-color="${C.bg0}"/></linearGradient></defs>
   <rect width="${W}" height="${H}" fill="url(#bg)"/>
   ${sc(`<text x="${a.x + 44}" y="58" font-size="25" font-weight="700" fill="${C.sub}" letter-spacing="2">${esc(hdr.left)}</text>
-  <text x="${W - 84}" y="58" text-anchor="end" font-size="21" fill="${C.faint}">${esc(hdr.right)}</text>`)}
+  ${strip ? `<clipPath id="hdrR"><rect x="${STRIP.x + STRIP.w + 12}" y="0" width="${W - 84 - STRIP.x - STRIP.w - 12}" height="90"/></clipPath>` : ""}
+  <text x="${W - 84}" y="58" text-anchor="end" font-size="21" fill="${C.faint}"${strip ? ' clip-path="url(#hdrR)"' : ""}>${esc(hdr.right)}</text>`)}
+  ${strip ? sc(nowStrip(d.np)) : ""}
   ${opts.cog === false ? "" : cog(active === "settings" || active === "logs")}
   ${page.noScale ? page.render(d, a) : sc(page.render(d, a))}
   ${sc(rail(active, d.claude))}

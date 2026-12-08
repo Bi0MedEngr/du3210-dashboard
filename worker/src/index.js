@@ -26,7 +26,7 @@ import gothicR from "../../fonts/UnifrakturMaguntia-Regular.ttf";
 import gothicB from "../../fonts/UnifrakturMaguntia-Bold.ttf";
 import neonR from "../../fonts/Monoton-Regular.ttf";
 import neonB from "../../fonts/Monoton-Bold.ttf";
-import { renderSVG, ALL_PAGES, FONTS, tapTargets, RADAR, radarLabelsSVG, LIST, LIST_COLORS, listTileSVG, trackRows, playlistTileRows, NP, NP_COLORS, digitCells, digitsSVG, launchTiles, LAUNCH_MAX, LAUNCH, LAUNCH_ICON_IDS, LOGBOX, glyphSheetSVG, LOG_COLORS, logLinesTxt } from "../../dashboard.mjs";
+import { renderSVG, ALL_PAGES, FONTS, tapTargets, RADAR, radarLabelsSVG, LIST, LIST_COLORS, listTileSVG, trackRows, playlistTileRows, NP, NP_COLORS, digitCells, digitsSVG, launchTiles, LAUNCH_MAX, LAUNCH, LAUNCH_ICON_IDS, LOGBOX, glyphSheetSVG, LOG_COLORS, logLinesTxt, STRIP_PAGES, stripTargets } from "../../dashboard.mjs";
 import { resolveConfig, getWeather, buildData, SAMPLE, buildClaude, buildLogs, radarCapsUrl, radarFrameUrl, radarTimes, radarLabel, RADAR_TIME } from "../../data.mjs";
 import radarBasePng from "../assets/radar_base.png";
 import RADAR_AREA from "../assets/radar_area.json";
@@ -151,6 +151,28 @@ function launchLayout(c) {
   return `! launch ${c.ip} ${c.port}\n! launchicon ${LAUNCH.icon} 6\n` + launchTiles(c.buttons.length).map((t, i) => `${t.x} ${t.y} ${t.w} ${t.h} launch:${c.buttons[i].id} launch\n`).join("");
 }
 
+// The now-playing strip's tap rows go last, and only when they all fit: the client keeps
+// at most CLIENT_MAX_TAPS rows (MAXT in client/dash.c) and drops the rest.
+const CLIENT_MAX_TAPS = 96;
+function stripLayout(body) {
+  const used = body.split("\n").filter((l) => l && l[0] !== "!").length, rows = stripTargets();
+  return used + rows.length <= CLIENT_MAX_TAPS ? rows.map((r) => r.join(" ")).join("\n") + "\n" : "";
+}
+
+// The strip's player state: just what it draws, or null (nothing playing, no Spotify, or
+// slow). It also keys the render cache, so a play/pause or a new track renders afresh.
+async function stripState(env) {
+  try {
+    const s = await Promise.race([playerState(env), new Promise((r) => setTimeout(() => r(null), 1500))]);
+    const it = s && s.item;
+    if (!it || !it.name) return null;
+    const artist = (it.artists || []).map((a) => a.name).join(", ");
+    return { track: it.name, artist, playing: !!s.is_playing, key: `${it.uri}.${s.is_playing ? 1 : 0}` };
+  } catch {
+    return null;
+  }
+}
+
 // Open-Meteo updates every 15 minutes; keep a copy per isolate for 5.
 const WX = new Map();
 async function cachedWeather(cfg) {
@@ -195,6 +217,7 @@ export default {
       const v = Number(url.searchParams.get("v")) || 1;
       let body = tapTargets(v);
       if (v >= 5 && keyOk(url, env)) body += launchLayout(await launchConfig(env));
+      if (v >= 7 && keyOk(url, env)) body += stripLayout(body);
       return new Response(body, { headers: { "content-type": "text/plain", "cache-control": "no-store" } });
     }
     if (url.pathname === "/launch/register") return launchRegister(request, url, env);
@@ -249,7 +272,8 @@ export default {
     let page = url.searchParams.get("page");
     if (!ALL_PAGES().some((p) => p.id === page)) page = ALL_PAGES()[0].id;
 
-    const cacheKey = `${url.search}|${keyOk(url, env)}`;
+    const np = STRIP_PAGES.includes(page) && keyOk(url, env) ? await stripState(env) : null;
+    const cacheKey = `${url.search}|${keyOk(url, env)}|${np ? np.key : "-"}`;
     const hit = page === "logs" ? null : RENDERED.get(cacheKey);  // the log changes with every POST
     if (hit && Date.now() - hit.at < (page === "music" ? 3000 : RENDER_TTL_MS)) return pngResponse(hit.png);
 
@@ -292,6 +316,7 @@ export default {
 
     data.claude = claude;
     data.launch = launch;
+    data.np = np;
     if (logs) data.logs = authed ? buildLogs(logBody, { tz: cfg.tz, launch, music: logNow, claude, weatherOk: !!wx, radarFrames: radarN })
       : { status: [], lines: [], device: "Logs need the dashboard key." };
     if (logs) data.logs.clientDraws = url.searchParams.get("lines") === "1";
