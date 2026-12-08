@@ -1,0 +1,39 @@
+#!/bin/bash
+# Fake wpa_cli for test/wifi_sim.c. State in $FAKE_WPA_DIR.
+D=${FAKE_WPA_DIR:?}; N=$D/nets; touch $N
+[ "$1" = -i ] && shift 2
+cmd=$1; shift
+case $cmd in
+  scan) echo OK ;;
+  scan_results)
+    printf 'bssid / frequency / signal level / flags / ssid\n'
+    printf 'aa:bb:cc:00:00:01\t2437\t-48\t[WPA2-PSK-CCMP][ESS]\tHomeNet\n'
+    printf 'aa:bb:cc:00:00:02\t5180\t-61\t[WPA2-PSK-CCMP][ESS]\tNeighbor 5G\n'
+    printf 'aa:bb:cc:00:00:12\t2412\t-71\t[WPA2-PSK-CCMP][ESS]\tNeighbor 5G\n'
+    printf 'aa:bb:cc:00:00:03\t2462\t-58\t[WPA2-EAP-CCMP][ESS]\tCorpSecure\n'
+    printf 'aa:bb:cc:00:00:04\t2412\t-66\t[ESS]\tCoffee Shop Guest\n'
+    printf 'aa:bb:cc:00:00:05\t2437\t-80\t[WPA2-PSK-CCMP][ESS]\tKris\\xe2\\x80\\x99s iPhone\n'
+    printf 'aa:bb:cc:00:00:06\t2437\t-77\t[WPA2-PSK-CCMP][ESS]\t\n'
+    printf 'aa:bb:cc:00:00:07\t2437\t-69\t[WPA-PSK-TKIP][WPA2-PSK-CCMP][ESS]\tA network with a really long name that goes on\n'
+    printf 'aa:bb:cc:00:00:08\t2437\t-83\t[WPA2-PSK-CCMP][ESS]\tTP-Link_4F21\n'
+    printf 'aa:bb:cc:00:00:09\t2437\t-88\t[WEP][ESS]\told-router\n'
+    printf 'aa:bb:cc:00:00:0a\t2437\t-90\t[WPA2-PSK-CCMP][ESS]\tATT8x4K2\n' ;;
+  list_networks)
+    printf 'network id / ssid / bssid / flags\n'
+    while IFS='|' read -r id ss fl; do printf '%s\t%s\tany\t%s\n' "$id" "$ss" "$fl"; done < $N ;;
+  status)
+    if [ -f $D/cur ]; then echo "wpa_state=COMPLETED"; echo "ssid=$(cat $D/cur)"; echo "ip_address=192.168.1.50"; else echo "wpa_state=SCANNING"; fi ;;
+  add_network) id=$(( $(wc -l < $N) + 0 )); echo "$id||[DISABLED]" >> $N; echo $id ;;
+  set_network)
+    id=$1 k=$2 v=$3
+    if [ "$k" = ssid ]; then ss=$(printf '%s' "$v" | xxd -r -p); awk -F'|' -v i=$id -v s="$ss" 'BEGIN{OFS="|"} $1==i{$2=s}1' $N > $N.t && mv $N.t $N; fi
+    [ "$k" = psk ] && printf '%s' "$v" > $D/psk_$id
+    echo OK ;;
+  select_network)
+    id=$1
+    if [ -n "$FAKE_WPA_REJECT" ]; then awk -F'|' -v i=$id 'BEGIN{OFS="|"} $1==i{$3="[TEMP-DISABLED]"}1' $N > $N.t && mv $N.t $N; rm -f $D/cur
+    else awk -F'|' -v i=$id '$1==i{print $2}' $N > $D/cur; awk -F'|' -v i=$id 'BEGIN{OFS="|"} {$3=($1==i)?"[CURRENT]":""}1' $N > $N.t && mv $N.t $N; fi
+    echo OK ;;
+  remove_network) awk -F'|' -v i=$1 '$1!=i' $N > $N.t && mv $N.t $N; echo OK ;;
+  *) echo OK ;;
+esac

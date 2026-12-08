@@ -488,13 +488,15 @@ function brightnessRow(cur) {
         <text x="${b.x + 62}" y="${cy + 7}" font-size="20" font-weight="700" fill="${col}">${b.name}</text>`;
     }).join("")}</g>`;
 }
-// Settings has two tabs, drawn in the header row: Display (fonts, screen) and Logs.
-const TABS = [{ id: "settings", label: "Display" }, { id: "logs", label: "Logs" }];
+// Settings tabs, drawn in the header row: Display (fonts, screen), Logs, and Wi-Fi (drawn by
+// the device itself; only clients that send wifi=1 have it).
+const TABS = [{ id: "settings", label: "Display" }, { id: "logs", label: "Logs" }, { id: "wifi", label: "Wi-Fi" }];
 export function settingsTabs() {
   return TABS.map((t, i) => ({ ...t, x: RAIL_W + 44 + i * 146, y: 22, w: 134, h: 46 }));
 }
-function tabsSVG(active) {
-  return `<g font-family="${fontStack("inter")}">${settingsTabs().map((t) => {
+function tabsSVG(active, d) {
+  const tabs = settingsTabs().filter((t) => t.id !== "wifi" || d.wifiTab || active === "wifi");
+  return `<g font-family="${fontStack("inter")}">${tabs.map((t) => {
     const on = t.id === active;
     return `${rrect(t.x, t.y, t.w, t.h, 23, `fill="${on ? C.accentDim : "none"}" stroke="${on ? C.accent : C.cardEdge}" stroke-width="${on ? 2.5 : 1.5}"`)}
       <text x="${t.x + t.w / 2}" y="${t.y + 30}" text-anchor="middle" font-size="19" font-weight="700" fill="${on ? C.accent : C.sub}" letter-spacing="1">${t.label.toUpperCase()}</text>`;
@@ -549,9 +551,12 @@ function pageLogs(d) {
     <g font-family="${fontStack("mono")}">${g.clientDraws ? "" : lines || `<text x="${x0}" y="${top}" font-size="16" fill="${C.faint}">Nothing logged yet.</text>`}</g>`;
 }
 
-export const SETTINGS = { id: "settings", label: "Settings", render: (d) => tabsSVG("settings") + pageSettings(d), noScale: true, header: () => ({ left: "", right: "" }) };
-export const LOGS = { id: "logs", label: "Logs", render: (d) => tabsSVG("logs") + pageLogs(d), noScale: true, header: () => ({ left: "", right: "" }) };
-export const ALL_PAGES = () => [...PAGES, SETTINGS, LOGS];
+export const SETTINGS = { id: "settings", label: "Settings", render: (d) => tabsSVG("settings", d) + pageSettings(d), noScale: true, header: () => ({ left: "", right: "" }) };
+export const LOGS = { id: "logs", label: "Logs", render: (d) => tabsSVG("logs", d) + pageLogs(d), noScale: true, header: () => ({ left: "", right: "" }) };
+// Wi-Fi: only the rail and tabs; the device draws the networks and keyboard over it.
+const pageWifi = (d) => (d.wifiTab ? "" : `<text x="${RAIL_W + 44}" y="140" font-family="${fontStack("inter")}" font-size="22" fill="${C.sub}">Wi-Fi setup needs newer mirror firmware.</text>`);
+export const WIFI = { id: "wifi", label: "Wi-Fi", render: (d) => tabsSVG("wifi", d) + pageWifi(d), noScale: true, header: () => ({ left: "", right: "" }) };
+export const ALL_PAGES = () => [...PAGES, SETTINGS, LOGS, WIFI];
 
 // Top-right cog that opens Settings (tap target in tapTargets).
 const COG = { cx: W - 40, cy: 42, r: 17 };
@@ -647,9 +652,11 @@ export function tapTargets(v = 1) {
   }
   if (v >= 2) {
     // v6: on Settings and Logs the cog closes them ("back": the page Settings was opened from).
-    if (v >= 6) ["settings", "logs"].forEach((on) => rows.push([W - 100, 0, 100, 100, "back", on]));
+    // v7: the Wi-Fi tab (the device draws that page).
+    const sp = v >= 7 ? ["settings", "logs", "wifi"] : ["settings", "logs"];
+    if (v >= 6) sp.forEach((on) => rows.push([W - 100, 0, 100, 100, "back", on]));
     rows.push([W - 100, 0, 100, 100, "settings"]);
-    settingsTabs().forEach((t) => ["settings", "logs"].forEach((on) => rows.push([t.x, t.y, t.w, t.h, t.id, on])));
+    settingsTabs().filter((t) => sp.includes(t.id)).forEach((t) => sp.forEach((on) => rows.push([t.x, t.y, t.w, t.h, t.id, on])));
     if (v >= 3) rows.push(["!", "refresh", "logs", 10]);
     settingsCards().forEach((c) => rows.push([c.x, c.y, c.w, c.h, `set:font=${c.font.id}`, "settings"]));
     if (v >= 4) {  // v4: brightness and the list header (older clients would take them for pages)

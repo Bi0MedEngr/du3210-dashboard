@@ -9,6 +9,8 @@
 #   /stock.txt        run the stock app instead of the dashboard
 #   /dash.conf        shell settings that override /etc/dash/dash.conf
 #   /dash/bin/dash    run this client binary instead of /etc/dash/dash
+#   /dash/wpa.conf    more Wi-Fi networks (wpa_supplicant blocks), added to the built-in ones
+#   /dash/wpa_saved.conf  copy of the networks joined on the Wi-Fi screen (restored after a reflash)
 #   /dash/log/        diag.txt, net.txt and a copy of the log are written here
 H=${DASH_HOME:-/etc/dash}
 MODE=${DASH_MODE:-installed}
@@ -24,14 +26,32 @@ wifi_down() {
   [ -n "$CHIP" ] && /etc/firmware/sta_ctrl.sh $CHIP unload >/dev/null 2>&1
 }
 
-wifi_up() {
+# The network list: built in (home, work), then the ones joined on the mirror's Wi-Fi
+# screen (/etc/dash/wpa_saved.conf, written by the client), then any on the SD card.
+# (Named wifi_start so an old SD dash.conf that redefines wifi_up has no effect.)
+SAVED=/etc/dash/wpa_saved.conf
+wpa_list() {
+  if [ ! -f $SAVED ] && [ -f $SD/dash/wpa_saved.conf ]; then
+    cp $SD/dash/wpa_saved.conf $SAVED && chmod 600 $SAVED && log "wifi: saved networks restored from the SD card"
+  fi
+  cat $H/wpa.conf > /tmp/wpa.conf
+  [ -f $SAVED ] && cat $SAVED >> /tmp/wpa.conf
+  if [ -f $SD/dash/wpa.conf ]; then
+    grep -v -e '^ctrl_interface' -e '^update_config' $SD/dash/wpa.conf >> /tmp/wpa.conf && log "wifi: adding the SD card's dash/wpa.conf"
+  fi
+  chmod 600 /tmp/wpa.conf
+  log "wifi: $(grep -c 'network={' /tmp/wpa.conf) networks"
+}
+
+wifi_start() {
   wifi_down
+  wpa_list
   sleep 1
   [ -n "$CHIP" ] && /etc/firmware/sta_ctrl.sh $CHIP load
   i=0
   while [ ! -e /sys/class/net/wlan0 ] && [ $i -lt 20 ]; do sleep 1; i=$((i + 1)); done
   ifconfig wlan0 up
-  wpa_supplicant -B -Dnl80211 -iwlan0 -c$H/wpa.conf
+  wpa_supplicant -B -Dnl80211 -iwlan0 -c/tmp/wpa.conf
   udhcpc -i wlan0 -b -R -t 20 -s /usr/share/udhcpc/default.script
 }
 
@@ -98,7 +118,7 @@ fi
 [ "$MODE" = test ] && DASH_SD=/nonexistent  # never start a firmware update from a test
 export DASH_URL DASH_REFRESH DASH_ROTATE DASH_TOUCH DASH_SD DASH_PRESENT DASH_KEY
 
-wifi_up
+wifi_start
 ADB_TRANSPORT_PORT=5555 /bin/adbd >/dev/null 2>&1 &
 log "adbd started (tcp 5555)"
 

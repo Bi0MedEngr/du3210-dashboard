@@ -170,6 +170,13 @@ static void blit_rgb(const uint8_t *img, int w, int h) {
   }
 }
 
+static void blit_part(const uint8_t *img, int x0, int y0, int w, int h) {  // a rectangle of a LWxLH image
+  for (int y = y0; y < y0 + h; y++) {
+    const uint8_t *s = img + ((size_t)y * LW + x0) * 3;
+    for (int x = x0; x < x0 + w; x++, s += 3) plot(x, y, pack(s[0], s[1], s[2]));
+  }
+}
+
 static void fill(int x0, int y0, int w, int h, uint8_t r, uint8_t g, uint8_t b) {
   uint32_t p = pack(r, g, b);
   for (int y = y0; y < y0 + h; y++)
@@ -431,7 +438,7 @@ static int launch_icon = 0, launch_icon_top = 0;  // icon box in a launch cell (
 
 static void load_layout(void) {
   size_t n;
-  char *b = (char *)http_get("/layout.txt?v=6", &n);
+  char *b = (char *)http_get("/layout.txt?v=7", &n);
   if (!b) return;
   b = realloc(b, n + 1);
   b[n] = 0;
@@ -520,6 +527,7 @@ static void touch_logical(int *lx, int *ly) {
 #define TOUCH_DOWN 1
 #define TOUCH_MOVE 2
 #define TOUCH_UP 4
+static int touch_quiet;  // the Wi-Fi keyboard is up: don't log where taps land
 static int touch_events(int *lx, int *ly) {
   struct input_event ev[32];
   int out = 0;
@@ -543,7 +551,7 @@ static int touch_events(int *lx, int *ly) {
     if (n < (ssize_t)sizeof ev) break;
   }
   if (out) touch_logical(lx, ly);
-  if (out & TOUCH_UP) logf_("touch up raw %d,%d -> %d,%d", ts.x, ts.y, *lx, *ly);
+  if ((out & TOUCH_UP) && !touch_quiet) logf_("touch up raw %d,%d -> %d,%d", ts.x, ts.y, *lx, *ly);
   return out;
 }
 
@@ -733,6 +741,8 @@ static int settings_set(const char *kv) {
   return 1;
 }
 
+#include "wifi.c"
+
 // ---------------------------------------------------------------- background fetching
 // A fetch thread keeps a decoded copy of every page (one per page in the layout) and the
 // radar frames, so a tap shows the stored page at once and the screen never waits on the
@@ -774,7 +784,8 @@ static int fetch_page(const char *name) {
   int pls = list_mode;
   pthread_mutex_unlock(&mu);
   // radar=0: the client draws the radar map and frames itself (see radar_fetch).
-  snprintf(path, sizeof path, "/?page=%s%s%s%s", name, strcmp(name, "radar") ? "" : "&radar=0",
+  // wifi=1: this client has the Wi-Fi screen (Settings shows its tab).
+  snprintf(path, sizeof path, "/?page=%s%s%s&wifi=1%s", name, strcmp(name, "radar") ? "" : "&radar=0",
            strcmp(name, "music") ? (strcmp(name, "logs") ? "" : "&lines=1") : pls ? "&np=1&list=playlists" : "&np=1", q);
   size_t n;
   uint8_t *png;
@@ -1442,7 +1453,7 @@ static void *fetcher(void *arg) {
       else if (t >= prefetch_at) {
         for (int i = 0; i < ntaps && !*other; i++) {
           if (strchr(taps[i].page, ':')) continue;  // an action (set:, act:, launch:...), not a page
-          if (!strcmp(taps[i].page, "logs")) continue;  // only worth fetching while it is on screen
+          if (!strcmp(taps[i].page, "logs") || !strcmp(taps[i].page, "wifi")) continue;  // only worth fetching while on screen
           page_t *q = page_slot(taps[i].page);
           if (strcmp(q->name, cur) && t >= q->retry && (!q->rgb || t - q->at >= 60)) snprintf(other, sizeof other, "%s", q->name);
         }
@@ -1583,8 +1594,7 @@ int main(int argc, char **argv) {
   const char *sd = getenv("DASH_SD") ? getenv("DASH_SD") : "/mnt/extsd";
   if (fb_open()) return 1;
   touch_open();
-  fill(0, 0, LW, LH, 11, 17, 32);
-  present();
+  wifi_init();
   const char *key = getenv("DASH_KEY");
   if (key && *key && strspn(key, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_") == strlen(key) && strlen(key) < 64)
     snprintf(key_q, sizeof key_q, "&key=%s", key);
@@ -1602,6 +1612,10 @@ int main(int argc, char **argv) {
   // Launch tile drag: armed on touch-down over a tile; lifted after a 0.5 s hold.
   struct { int armed, lifted, from, sx, sy, fx, fy, gx, gy, gw, gh; double t0; uint8_t *cell; } dg = {0};
   int shown_bad = -1, rcur = 0, need = 1;
+  // Wi-Fi: the splash shows until the first page; with no address for a while the Wi-Fi
+  // screen opens by itself.
+  int ever_shown = 0, has_ip = 0, wifi_was = 0;
+  double ip_check = 0, ip_seen = now_s();
   double rnext = 0;
   // Playlist scrolling (main thread): position, fling speed, finger state.
   struct {
@@ -1616,6 +1630,28 @@ int main(int argc, char **argv) {
     page_t *p = page_slot(page);
     int on_radar = !strcmp(page, "radar"), on_music = !strcmp(page, "music"), on_launch = !strcmp(page, "launch");
     int on_logs = !strcmp(page, "logs");
+    int on_wifi = !strcmp(page, "wifi"), splash = !ever_shown && !on_wifi && !p->rgb, wifi_bg = on_wifi && p->rgb && has_ip;
+    if (t >= ip_check) {
+      has_ip = net_has_ip(), ip_check = t + 1;
+      if (has_ip) ip_seen = t;
+    }
+    if (!on_wifi && t - ip_seen >= (ever_shown ? 60 : 45)) {  // no Wi-Fi: open the setup screen
+      if (strcmp(page, "settings") && strcmp(page, "logs")) snprintf(back_page, sizeof back_page, "%s", page);
+      snprintf(page, sizeof page, "wifi"), snprintf(want, sizeof want, "wifi");
+      kick = 1, bad = 0, need = 1, ip_seen = t;
+      pthread_cond_signal(&wake);
+      wifi_open(1, ever_shown);
+      pthread_mutex_unlock(&mu);
+      continue;
+    }
+    if (on_wifi && wifi_tick(has_ip)) {  // closed: back to the page it was opened from
+      wifi_closed();
+      snprintf(page, sizeof page, "%s", back_page), snprintf(want, sizeof want, "%s", page);
+      kick = 1, bad = 0, need = 1, shown_rgen = 0;
+      pthread_cond_signal(&wake);
+      pthread_mutex_unlock(&mu);
+      continue;
+    }
     int lmax = lst.n * lst.rowh - lst.h;
     if (lmax < 0) lmax = 0;
     if (on_music && lst.n) {
@@ -1666,7 +1702,15 @@ int main(int argc, char **argv) {
     }
     lg.hold = on_logs && (ls.pos > 0.5 || ls.dragging || ls.vel);  // keep the lines still while read
     int moving = ls.dragging || ls.vel || ls.anim || scrub.active || dg.lifted;
-    if (p->rgb && (need || (p->gen != shown_gen && !moving) || bad != shown_bad || (on_radar && rad.gen != shown_rgen))) {
+    if (on_wifi || splash) {
+      int rx, ry, rw, rh;
+      splash_ip = has_ip;
+      if (wifi_render(on_wifi ? p->rgb : NULL, p->w, p->h, wifi_bg, splash, need || (on_wifi && p->gen != shown_gen), &rx, &ry, &rw, &rh))
+        blit_part(wcv, rx, ry, rw, rh), present();
+      need = 0, wifi_was = 1;
+      if (on_wifi) shown_gen = p->gen;
+    } else if (p->rgb && (need || wifi_was || (p->gen != shown_gen && !moving) || bad != shown_bad || (on_radar && rad.gen != shown_rgen))) {
+      ever_shown = 1, wifi_was = 0;
       blit_rgb(p->rgb, p->w > LW ? LW : p->w, p->h > LH ? LH : p->h);
       if (on_radar && rad.n) {
         if (rad.gen != shown_rgen) rcur = rad.n - 1, rnext = t + 2.0;  // start on the newest
@@ -1742,7 +1786,7 @@ int main(int argc, char **argv) {
     pthread_mutex_unlock(&mu);
 
     sd_check(sd);
-    int wait_ms = moving ? 16 : (on_music && lst.np_playing) || (on_launch && (lp.state || dg.armed)) ? 50 : 1000;
+    int wait_ms = on_wifi || splash ? 80 : moving ? 16 : (on_music && lst.np_playing) || (on_launch && (lp.state || dg.armed)) ? 50 : 1000;
     if (on_radar && rad.n) {
       int r = (int)((rnext - now_s()) * 1000);
       wait_ms = r < 0 ? 0 : r < wait_ms ? r : wait_ms;
@@ -1751,6 +1795,18 @@ int main(int argc, char **argv) {
     if (ts.fd >= 0 && poll(&pf, 1, wait_ms) > 0) {
       int x = 0, y = 0, ev = touch_events(&x, &y);
       double tn = now_s();
+      if (ev && (on_wifi || splash)) {
+        int r = wifi_touch(ev, x, y, wifi_bg, splash);
+        if (r == 2) {  // "Choose a network" on the splash
+          pthread_mutex_lock(&mu);
+          snprintf(page, sizeof page, "wifi"), snprintf(want, sizeof want, "wifi");
+          kick = 1, need = 1;
+          pthread_cond_signal(&wake);
+          pthread_mutex_unlock(&mu);
+          wifi_open(1, 0);
+        }
+        if (r) continue;
+      }
       int inside = in_list && x >= lx && x < lx + lw && y >= ly && y < ly + lh;
       pthread_mutex_lock(&mu);
       int bx = lst.bx, bw = lst.bw, by = lst.by, bh = lst.bh, dur = lst.np_dur;
@@ -1893,8 +1949,10 @@ int main(int argc, char **argv) {
           } else if (!strcmp(pg, "logs") && !strcmp(page, "logs")) {  // the Logs tab again: back to the newest
             ls.pos = 0, ls.vel = 0, ls.dragging = 0;
           } else if (*pg && strcmp(pg, page)) {
-            if (strcmp(page, "settings") && strcmp(page, "logs")) snprintf(back_page, sizeof back_page, "%s", page);
+            if (strcmp(page, "settings") && strcmp(page, "logs") && strcmp(page, "wifi")) snprintf(back_page, sizeof back_page, "%s", page);
+            if (!strcmp(page, "wifi")) wifi_closed();
             snprintf(page, sizeof page, "%s", pg);
+            if (!strcmp(page, "wifi")) wifi_open(0, 0);
             pthread_mutex_lock(&mu);
             snprintf(want, sizeof want, "%s", page);
             kick = 1, bad = 0;

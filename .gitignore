@@ -6,3 +6,4 @@ preview.svg
 preview.png
 .DS_Store
 .dev.vars
+client/test/wifi_sim

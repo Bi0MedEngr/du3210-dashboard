@@ -296,6 +296,7 @@ export default {
       : { status: [], lines: [], device: "Logs need the dashboard key." };
     if (logs) data.logs.clientDraws = url.searchParams.get("lines") === "1";
     data.bright = url.searchParams.get("bright");
+    data.wifiTab = url.searchParams.get("wifi") === "1";
     if (page === "music") {
       data.listMode = listMode, data.playlistsOk = playlistsOk, data.clientProgress = url.searchParams.get("np") === "1";
       data.music = music;
