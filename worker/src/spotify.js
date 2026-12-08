@@ -4,7 +4,8 @@
 //   /spotify/login     start linking (only while nothing is linked, or with ?key=DASH_KEY)
 //   /spotify/callback  Spotify redirects here; stores the refresh token
 //   /spotify/act?do=toggle|play|pause|next|prev|shuffle|repeat, do=seek&ms=N, do=pick&pl=PLAYLIST&i=N (play track N of a playlist),
-//     or do=startpl&v=VERSION&i=N (start row N of the playlists list, see playlistRows)
+//     or do=startpl&v=VERSION&i=N (open row N of the playlists list in the track list, see
+//     playlistRows: it only browses; nothing plays until a track is picked)
 const API = "https://api.spotify.com/v1";
 const SCOPES = "user-read-currently-playing user-read-playback-state user-modify-playback-state playlist-read-private playlist-read-collaborative user-read-recently-played";
 const K_REFRESH = "spotify:refresh", K_ACCESS = "spotify:access", K_STATE = "spotify:state:";
@@ -38,6 +39,90 @@ async function accessToken(env) {
   return t.access_token;
 }
 
+// ---- the remembered player. Spotify forgets a paused session after a while (/me/player then
+// answers 204), so the last state seen is kept (isolate + KV) and shown paused, and "play"
+// resumes it at the same spot on the same device.
+const K_LAST = "spotify:last";
+const LAST = { key: "", val: null };
+function trimState(s) {
+  const it = s.item;
+  return {
+    at: Date.now(), is_playing: !!s.is_playing, progress_ms: s.progress_ms || 0,
+    shuffle_state: !!s.shuffle_state, repeat_state: s.repeat_state || "off",
+    device: s.device ? { id: s.device.id, name: s.device.name } : null,
+    context: s.context ? { type: s.context.type, uri: s.context.uri } : null,
+    item: {
+      uri: it.uri, name: it.name, duration_ms: it.duration_ms || 0, type: it.type,
+      linked_from: it.linked_from ? { uri: it.linked_from.uri } : undefined,
+      artists: (it.artists || []).map((a) => ({ name: a.name })),
+      album: it.album ? { name: it.album.name, images: it.album.images || [] } : undefined,
+      images: it.images, show: it.show ? { name: it.show.name } : undefined,
+    },
+  };
+}
+async function remember(env, s) {
+  const it = s && s.item;
+  if (!it || !it.uri) return;
+  // Once per track and play state; while paused also per position (a seek while paused).
+  const key = `${it.uri}|${s.is_playing ? 1 : `0|${Math.round((s.progress_ms || 0) / 2000)}`}`;
+  if (LAST.key === key) return;
+  LAST.key = key, LAST.val = trimState(s);
+  await env.DASH_KV.put(K_LAST, JSON.stringify(LAST.val), { expirationTtl: 7 * 86400 }).catch(() => {});
+}
+// The remembered state, paused, or {} when there is none.
+async function lastState(env) {
+  const kv = await env.DASH_KV.get(K_LAST, "json").catch(() => null);
+  const v = [kv, LAST.val].filter(Boolean).sort((a, b) => b.at - a.at)[0];
+  return v ? { ...v, is_playing: false, remembered: true } : {};
+}
+// The live player answer (200 JSON), remembered; else the remembered one.
+async function livePlayer(env, r) {
+  if (r.status === 200) {
+    const s = await r.json();
+    if (s && s.item) return remember(env, s).then(() => s);
+  } else if (r.status !== 204) {
+    return null;
+  }
+  return lastState(env);
+}
+
+// Start playback; with no active device Spotify answers 404, so then ask for one: the
+// remembered device if it's still around, else any available one.
+async function play(env, call, body) {
+  const r = await call("PUT", "/me/player/play", body);
+  if (r.status !== 404) return r;
+  const d = await call("GET", "/me/player/devices"), list = d.ok ? (await d.json()).devices || [] : [];
+  const last = await lastState(env), want = last.device && last.device.id;
+  const dev = list.find((x) => x.id === want) || list.find((x) => x.is_active) || list[0];
+  return dev ? call("PUT", `/me/player/play?device_id=${encodeURIComponent(dev.id)}`, body) : r;
+}
+async function resume(env, call) {
+  const v = await lastState(env), it = v.item;
+  if (!it) return play(env, call);
+  const pos = Math.max(0, Math.min(v.progress_ms || 0, (it.duration_ms || 1) - 1000));
+  const ctxUri = v.context && /^spotify:(playlist|album|artist|show):/.test(v.context.uri || "") ? v.context.uri : null;
+  let r = ctxUri ? await play(env, call, { context_uri: ctxUri, offset: { uri: it.uri }, position_ms: pos }) : null;
+  if (!r || !r.ok) r = await play(env, call, { uris: [it.uri], position_ms: pos });
+  return r;
+}
+
+// ---- browsing: a playlist picked from "Your playlists" fills the track list without playing.
+// It holds until a track is picked, the player moves to another context, or 15 minutes pass.
+// KV plus the isolate's copy, whichever is newer ({id: null} records a clear).
+const K_BROWSE = "spotify:browse", BROWSE_MS = 15 * 60000;
+let BROWSE = null;
+async function setBrowse(env, b) {
+  BROWSE = { ...(b || { id: null }), at: Date.now() };
+  await env.DASH_KV.put(K_BROWSE, JSON.stringify(BROWSE), { expirationTtl: 3600 }).catch(() => {});
+}
+async function browseId(env, s) {
+  const kv = await env.DASH_KV.get(K_BROWSE, "json").catch(() => null);
+  const b = [kv, BROWSE].filter(Boolean).sort((x, y) => y.at - x.at)[0];
+  if (!b || !b.id || Date.now() - b.at > BROWSE_MS || !PLAYLIST_ID.test(b.id)) return null;
+  const now = contextPlaylist(s);
+  return now === b.id || now !== b.ctx ? null : b.id;
+}
+
 export async function spotifyRoute(url, env, keyOk, ctx) {
   const p = url.pathname;
   if (p === "/spotify/act" && env.DASH_KEY && !keyOk) return new Response("unauthorized\n", { status: 401 });
@@ -69,26 +154,34 @@ export async function spotifyRoute(url, env, keyOk, ctx) {
       body: body ? JSON.stringify(body) : undefined,
     });
     if (act === "pick") {
+      await setBrowse(env, null);
       const pl = url.searchParams.get("pl") || "", i = Number(url.searchParams.get("i"));
       if (!PLAYLIST_ID.test(pl) || !Number.isInteger(i) || i < 0 || i > 9999) return new Response("bad pick\n", { status: 400 });
       // By track, not position: Spotify skips unplayable entries, so a position can land further down.
       const tracks = await listTracks(env, pl).catch(() => null), t = tracks && tracks[i];
       if (t && !t.ok) return new Response("unplayable\n", { status: 409 });
       const ctx = `spotify:playlist:${pl}`;
-      let r = await call("PUT", "/me/player/play", { context_uri: ctx, offset: t ? { uri: t.alt || t.uri } : { position: i } });
-      if (!r.ok && t) r = await call("PUT", "/me/player/play", { context_uri: ctx, offset: { position: i } });
+      let r = await play(env, call, { context_uri: ctx, offset: t ? { uri: t.alt || t.uri } : { position: i } });
+      if (!r.ok && t) r = await play(env, call, { context_uri: ctx, offset: { position: i } });
       return new Response(`pick ${r.status}\n`, { status: r.ok ? 200 : 502 });
     }
     if (act === "startpl") {
       const rows = await playlistRows(env, ctx), i = Number(url.searchParams.get("i"));
       const row = rows && rows.version === url.searchParams.get("v") && rows.rows[i];
       if (!row) return new Response("stale list\n", { status: 409 });
-      const r = await call("PUT", "/me/player/play", { context_uri: `spotify:playlist:${row.id}` });
-      return new Response(`startpl ${r.status}\n`, { status: r.ok ? 200 : 502 });
+      const st = await playerState(env).catch(() => null);
+      await setBrowse(env, { id: row.id, ctx: contextPlaylist(st) });
+      return new Response(`browse ${row.id}\n`);
     }
-    if (act === "toggle") {
+    let live = null;  // the player, when this action needs it
+    if (act === "toggle" || act === "play") {
       const s = await call("GET", "/me/player");
-      act = s.status === 200 && (await s.json()).is_playing ? "pause" : "play";
+      live = s.status === 200 ? await s.json() : {};
+      if (act === "toggle") act = live.is_playing ? "pause" : "play";
+    }
+    if (act === "play" && !(live && live.item)) {  // nothing active: resume the remembered track where it stopped
+      const r = await resume(env, call);
+      return new Response(`resume ${r.status}\n`, { status: r.ok ? 200 : 502 });
     }
     if (act === "seek") {  // scrubbing on the device: position in ms
       const ms = Number(url.searchParams.get("ms"));
@@ -174,8 +267,7 @@ export async function playerState(env) {
   const tok = await accessToken(env);
   if (!tok) return null;
   const r = await fetch(`${API}/me/player?market=from_token`, { headers: { authorization: `Bearer ${tok}` } });
-  if (r.status === 204) return {};
-  return r.ok ? r.json() : null;
+  return livePlayer(env, r);
 }
 
 // "np ID PLAYING PROGRESS_MS DURATION_MS" for the device's progress bar and clock.
@@ -191,8 +283,9 @@ export async function playingList(env, s) {
   if (!s) return null;
   const tok = await accessToken(env);
   if (!tok) return null;
-  if (!s.item && !s.context) return { none: "idle" };
-  const id = contextPlaylist(s);
+  const browse = await browseId(env, s);
+  if (!browse && !s.item && !s.context) return { none: "idle" };
+  const id = browse || contextPlaylist(s);
   if (!id) return { none: "context" };
   const meta = await playlistMeta(tok, id);
   if (!meta) return { none: "private" };
@@ -299,9 +392,9 @@ export async function nowPlaying(env) {
   const tok = await accessToken(env);
   if (!tok) return { linked: false };
   const r = await fetch(`${API}/me/player?additional_types=episode`, { headers: { authorization: `Bearer ${tok}` } });
-  if (r.status === 204) return { linked: true, playing: false, idle: true };
-  if (!r.ok) return { linked: true, error: r.status };
-  const s = await r.json(), it = s.item || {};
+  const s = await livePlayer(env, r);
+  if (!s) return { linked: true, error: r.status };
+  const it = s.item || {}, browse = await browseId(env, s), plId = browse || contextPlaylist(s);
   const imgs = (it.album && it.album.images) || (it.images) || [];
   const art = imgs.find((i) => i.width && i.width <= 320) || imgs[imgs.length - 1] || imgs[0];
   return {
@@ -310,6 +403,6 @@ export async function nowPlaying(env) {
     album: (it.album && it.album.name) || "", artUrl: art ? art.url : null,
     progress: s.progress_ms || 0, duration: it.duration_ms || 0,
     device: s.device ? s.device.name : "", shuffle: !!s.shuffle_state, repeat: s.repeat_state || "off",
-    playlist: contextPlaylist(s) ? (await playlistMeta(tok, contextPlaylist(s)).catch(() => null)) || { none: "private" } : null,
+    playlist: plId ? (await playlistMeta(tok, plId).catch(() => null)) || { none: "private" } : null,
   };
 }

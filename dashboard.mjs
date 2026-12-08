@@ -275,6 +275,7 @@ LIST.head = { x: LIST.x, y: LIST.y, w: LIST.w, h: 58 };
 function listCard(m, mode, plsOk) {
   const L = LIST, pl = m && m.playlist, pls = mode === "playlists";
   const note = pls ? (plsOk ? "" : "Re-link Spotify to list playlists (/spotify/login with the key).")
+    : pl && !pl.none ? ""
     : !m || !m.linked || m.idle || m.error ? "Play a playlist, or pick one above."
     : !pl ? "Not playing from a playlist."
     : pl.none ? "Spotify only lists tracks of your own playlists." : "";
