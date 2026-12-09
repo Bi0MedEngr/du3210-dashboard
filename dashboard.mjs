@@ -561,6 +561,7 @@ export const WIFI = { id: "wifi", label: "Wi-Fi", render: (d) => tabsSVG("wifi",
 export const GAMES = [
   { id: "doom", title: "DOOM", sub: "Knee-Deep in the Dead", note: "Shareware episode 1, 9 levels", color: "#e2452c" },
   { id: "wolf", title: "WOLF 3D", sub: "Escape from Wolfenstein", note: "Shareware episode 1, 10 levels", color: "#c9a227" },
+  { id: "duke", title: "DUKE", sub: "Duke Nukem: Shrapnel City", note: "1991 shareware episode, in DOSBox", color: "#3fb6e8" },
 ];
 export function gameCards() {
   return GAMES.map((g, i) => ({ ...g, x: RAIL_W + 44 + i * 444, y: 100, w: 420, h: 330 }));
