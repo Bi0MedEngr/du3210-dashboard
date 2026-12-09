@@ -662,7 +662,8 @@ function miniGauge(c, cy) {
   const one = (w, cx, tag) => {
     const r = 21, sw = 6, len = 2 * Math.PI * r;
     if (!w) return `<circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="${C.cardEdge}" stroke-width="${sw}"/>`;
-    const col = c.age > STALE_S ? C.faint : level(w.pct), p = Math.max(0, Math.min(100, w.pct)) / 100;
+    // Whole percents, like the label: a fraction-of-a-percent change shouldn't re-render every page.
+    const col = c.age > STALE_S ? C.faint : level(w.pct), p = Math.max(0, Math.min(100, Math.round(w.pct))) / 100;
     return `<circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="${col}" stroke-opacity="0.22" stroke-width="${sw}"/>
       ${p > 0 ? `<circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="${col}" stroke-width="${sw}" stroke-linecap="round" stroke-dasharray="${(len * p).toFixed(1)} ${len.toFixed(1)}" transform="rotate(-90 ${cx} ${cy})"/>` : ""}
       <text x="${cx}" y="${cy + 2}" text-anchor="middle" font-size="15" font-weight="700" fill="${C.ink}">${Math.round(w.pct)}</text>
