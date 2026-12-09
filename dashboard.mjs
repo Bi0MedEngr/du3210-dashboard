@@ -560,6 +560,7 @@ export const WIFI = { id: "wifi", label: "Wi-Fi", render: (d) => tabsSVG("wifi",
 // Games: each card starts SD dash/games/ID.sh on the mirror (client run_game, v8 layout).
 export const GAMES = [
   { id: "doom", title: "DOOM", sub: "Knee-Deep in the Dead", note: "Shareware episode 1, 9 levels", color: "#e2452c" },
+  { id: "wolf", title: "WOLF 3D", sub: "Escape from Wolfenstein", note: "Shareware episode 1, 10 levels", color: "#c9a227" },
 ];
 export function gameCards() {
   return GAMES.map((g, i) => ({ ...g, x: RAIL_W + 44 + i * 444, y: 100, w: 420, h: 330 }));
@@ -574,7 +575,7 @@ function pageGames(d) {
     <path d="M${g.x + g.w / 2 - 52} ${g.y + g.h - 77} l22 13 l-22 13 z" fill="${C.accent}"/>
     <text x="${g.x + g.w / 2 + 12}" y="${g.y + g.h - 54}" text-anchor="middle" font-size="24" font-weight="700" fill="${C.accent}">Play</text>`).join("");
   return `<g font-family="${fontStack("inter")}">${cards}
-    <text x="${RAIL_W + 44}" y="${H - 60}" font-size="21" fill="${C.sub}">Left side: move and turn (push far to run). Right side: fire, use, weapon, map. EXIT returns here. No sound.</text>
+    <text x="${RAIL_W + 44}" y="${H - 60}" font-size="21" fill="${C.sub}">Left side: move and turn (push far to run). Right side: fire, open/use, weapon. EXIT returns here. No sound.</text>
     <text x="${RAIL_W + 44}" y="${H - 30}" font-size="18" fill="${C.faint}">Game files live on the SD card in dash/games.</text></g>`;
 }
 export const GAMES_PAGE = { id: "games", label: "Games", render: (d) => tabsSVG("games", d) + pageGames(d), noScale: true, header: () => ({ left: "", right: "" }) };
