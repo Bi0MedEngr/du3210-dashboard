@@ -23,13 +23,22 @@ static col_t BG0 = {11, 17, 32}, CARD = {22, 35, 63}, EDGE = {34, 49, 80}, INK =
              SUB = {138, 160, 198}, FAINT = {90, 111, 149}, ACC = {74, 168, 255}, ACCDIM = {29, 58, 99},
              BAD = {255, 90, 90}, OK = {76, 217, 123}, PRESS = {40, 62, 104};
 
+static int cv_alpha = 255, cv_clip_y = LH;  // global opacity and a bottom clip (the splash's horizon)
 static inline void cv_blend(int x, int y, const uint8_t *c, int a) {  // a: 0..255
-  if (x < 0 || y < 0 || x >= LW || y >= LH || a <= 0) return;
+  if (cv_alpha < 255) a = a * cv_alpha / 255;
+  if (x < 0 || y < 0 || x >= LW || y >= cv_clip_y || a <= 0) return;
   uint8_t *p = wcv + ((size_t)y * LW + x) * 3;
   if (a >= 255) { p[0] = c[0], p[1] = c[1], p[2] = c[2]; return; }
   for (int i = 0; i < 3; i++) p[i] = (uint8_t)((p[i] * (255 - a) + c[i] * a) / 255);
 }
 static void cv_fill(int x0, int y0, int w, int h, const uint8_t *c) {
+  if (cv_alpha == 255 && x0 >= 0 && y0 >= 0 && x0 + w <= LW && y0 + h <= cv_clip_y) {  // opaque: straight stores
+    for (int y = y0; y < y0 + h; y++) {
+      uint8_t *p = wcv + ((size_t)y * LW + x0) * 3;
+      for (int x = 0; x < w; x++, p += 3) p[0] = c[0], p[1] = c[1], p[2] = c[2];
+    }
+    return;
+  }
   for (int y = y0; y < y0 + h; y++)
     for (int x = x0; x < x0 + w; x++) cv_blend(x, y, c, 255);
 }
@@ -64,7 +73,7 @@ static void cv_disc(double cx, double cy, double r, const uint8_t *c) {
 
 // ---- text
 typedef struct { const ui_face_t *d; uint8_t *a; int aw; } face_t;
-static face_t F_r20 = {&ui_r20_def}, F_r24 = {&ui_r24_def}, F_b24 = {&ui_b24_def}, F_b30 = {&ui_b30_def}, F_b40 = {&ui_b40_def};
+static face_t F_r20 = {&ui_r20_def}, F_r24 = {&ui_r24_def}, F_b24 = {&ui_b24_def}, F_b30 = {&ui_b30_def}, F_b40 = {&ui_b40_def}, F_b76 = {&ui_b76_def};
 static void face_load(face_t *f) {
   int w, h, c;
   f->a = stbi_load_from_memory(f->d->png, f->d->png_len, &w, &h, &c, 1);
@@ -490,9 +499,8 @@ static void wf_post(int job) {  // call with wf_mu held
 }
 
 static void wifi_init(void) {
-  face_load(&F_r20), face_load(&F_r24), face_load(&F_b24), face_load(&F_b30), face_load(&F_b40);
-  wcv = malloc((size_t)LW * LH * 3);
-  wcv_prev = malloc((size_t)LW * LH * 3);
+  face_load(&F_r20), face_load(&F_r24), face_load(&F_b24), face_load(&F_b30), face_load(&F_b40), face_load(&F_b76);
+  // wcv/wcv_prev (2 x 2.9 MB) are allocated by wifi_render and freed by wifi_release.
   pthread_t th;
   if (pthread_create(&th, NULL, wf_thread, NULL)) logf_("wifi: no thread");
 }
@@ -725,19 +733,200 @@ static void layout_msg(int online) {
   }
 }
 
-// Splash before the first page: what the mirror is doing instead of a blank screen.
+// Splash before the first page: "Claude Nine". A cloud drifts in, an orange spark peeks
+// out from behind it, ducks, then pops up like the sun and keeps turning; the wordmark
+// rises in with a shimmer, and a status line says what the mirror is doing.
 static int splash_ip;
-static void layout_splash(void) {
-  if (L_draw) {
-    cv_fill(0, 0, LW, LH, BG0);
-    int dots = (int)(now_s() * 2.5) % 4;
-    const char *t = splash_ip ? "Loading the dashboard" : "Connecting to Wi-Fi";
-    int w = text_w(&F_b40, t);
-    text(&F_b40, LW / 2 - w / 2 - 28, 250, t, INK);
-    for (int i = 0; i < 3; i++) cv_disc(LW / 2 + w / 2 - 6 + i * 16, 242, 5, i < dots ? ACC : EDGE);
-    text_c(&F_r24, LW / 2, 298, splash_ip ? "Reaching the dashboard server." : "Looking for a network the mirror knows.", SUB);
+static double splash_t0, splash_fake_t = -1;  // fake_t: the host test's clock
+static double splash_t(void) {
+  if (splash_fake_t >= 0) return splash_fake_t;
+  if (!splash_t0) splash_t0 = now_s();
+  return now_s() - splash_t0;
+}
+#define SPLASH_MIN 3.4  // seconds the splash holds even when the first page is already here
+static col_t SPARK = {217, 119, 87}, SPARK_HI = {255, 196, 160}, CLOUD = {200, 213, 236}, CLOUD_SH = {150, 168, 204};
+static double clampd(double v, double a, double b) { return v < a ? a : v > b ? b : v; }
+static double ease_out(double t) { t = clampd(t, 0, 1); return 1 - (1 - t) * (1 - t) * (1 - t); }
+static double ease_back(double t) {  // overshoots, then settles
+  t = clampd(t, 0, 1);
+  const double c1 = 2.2, c3 = c1 + 1;
+  return 1 + c3 * pow(t - 1, 3) + c1 * pow(t - 1, 2);
+}
+// Splash sprites, built once and freed with the canvases (wifi_release): the spark's glow, the
+// Claude mark (splash_logo.h, 2x size, turned and sampled each frame) and the cloud's two
+// coverage masks (shadow, cloud). Cuts a splash frame from ~40 ms to a few.
+#include "splash_logo.h"
+#define GLOW_R 113  // 66 * 1.7
+#define SPK_R 76    // half the drawn spark box (the mark is 132 px across)
+static uint8_t *glow_a, *logo_a;
+#define CLD_W 320
+#define CLD_H 160
+#define CLD_OX 160  // mask x of the cloud's center line
+#define CLD_OY 134  // mask y of the cloud's base line (the puffs underneath hang ~16 px below it)
+static uint8_t *cld_a[2];
+static void sprites_free(void) {
+  free(glow_a), free(logo_a), free(cld_a[0]), free(cld_a[1]);
+  glow_a = logo_a = cld_a[0] = cld_a[1] = NULL;
+}
+static float sd_rrect(float px, float py, float x, float y, float w, float h, float r) {  // signed distance
+  float qx = fabsf(px - (x + w / 2)) - (w / 2 - r), qy = fabsf(py - (y + h / 2)) - (h / 2 - r);
+  float ox = qx > 0 ? qx : 0, oy = qy > 0 ? qy : 0, in = qx > qy ? qx : qy;
+  return sqrtf(ox * ox + oy * oy) + (in < 0 ? in : 0) - r;
+}
+static float smin(float a, float b, float k) {  // a soft union: the puffs melt into each other
+  float h = k - fabsf(a - b);
+  return (a < b ? a : b) - (h > 0 ? h * h / (4 * k) : 0);
+}
+static void sprites_build(void) {
+  if (glow_a) return;
+  int G = 2 * GLOW_R + 1;
+  glow_a = malloc((size_t)G * G);
+  for (int y = 0; y < G; y++)
+    for (int x = 0; x < G; x++) {
+      float d = sqrtf((float)((x - GLOW_R) * (x - GLOW_R) + (y - GLOW_R) * (y - GLOW_R))) / GLOW_R;
+      glow_a[y * G + x] = d < 1 ? (uint8_t)(70 * (1 - d) * (1 - d)) : 0;
+    }
+  logo_a = malloc((size_t)LOGO_N * LOGO_N);
+  for (size_t i = 0, o = 0; i + 1 < sizeof logo_rle; i += 2) memset(logo_a + o, logo_rle[i + 1], logo_rle[i]), o += logo_rle[i];
+  // The cloud: puffs on top, a body, and smaller puffs underneath so the bottom is fluffy too.
+  static const float P[][3] = {{-88, -28, 40}, {-28, -62, 62}, {48, -46, 50}, {98, -22, 32},
+                               {-100, -14, 24}, {-54, -12, 28}, {-8, -14, 30}, {40, -13, 28}, {86, -16, 24}};
+  for (int k = 0; k < 2; k++) {
+    float oy = k ? 0 : 7;
+    cld_a[k] = malloc((size_t)CLD_W * CLD_H);
+    for (int y = 0; y < CLD_H; y++)
+      for (int x = 0; x < CLD_W; x++) {
+        float px = x + 0.5f - CLD_OX, py = y + 0.5f - CLD_OY, d = sd_rrect(px, py, -128, -44 + oy, 256, 26, 13);
+        for (int i = 0; i < 9; i++) {
+          float ex = px - P[i][0], ey = py - (P[i][1] + oy);
+          d = smin(d, sqrtf(ex * ex + ey * ey) - P[i][2], 8);
+        }
+        cld_a[k][y * CLD_W + x] = d <= -0.5f ? 255 : d >= 0.5f ? 0 : (uint8_t)((0.5f - d) * 255);
+      }
   }
-  if (!splash_ip) button(LW / 2 - 150, 360, 300, 64, T_SPLASH, "Choose a network", &F_b24, 0);
+}
+// The glow, then the mark turned by rot, in one pass: each pixel samples the 2x mask
+// (bilinear, fixed point) at its rotated position.
+static void spark(double cx, double cy, double rot) {
+  int G = 2 * GLOW_R + 1, icx = (int)lround(cx), icy = (int)lround(cy), gx = icx - GLOW_R, gy = icy - GLOW_R;
+  float fx = (float)(cx - icx), fy = (float)(cy - icy);
+  int c = (int)lroundf((float)cos(rot) * 2 * 65536), sn = (int)lroundf((float)sin(rot) * 2 * 65536), half = LOGO_N / 2 * 65536;
+  for (int y = 0; y < G; y++) {
+    int dy = y - GLOW_R, in_y = dy >= -SPK_R && dy < SPK_R;
+    for (int x = 0; x < G; x++) {
+      int a = glow_a[y * G + x], dx = x - GLOW_R;
+      if (in_y && dx >= -SPK_R && dx < SPK_R) {
+        float px = dx + 0.5f - fx, py = dy + 0.5f - fy;  // the screen pixel, from the spark's center
+        int u = (int)(c * px + sn * py) + half - 32768, v = (int)(-sn * px + c * py) + half - 32768;  // 16.16, into the mask
+        int ui = u >> 16, vi = v >> 16;
+        if (ui >= 0 && vi >= 0 && ui < LOGO_N - 1 && vi < LOGO_N - 1) {
+          const uint8_t *m = logo_a + vi * LOGO_N + ui;
+          int wu = (u >> 8) & 255, wv = (v >> 8) & 255;
+          int top = m[0] * (256 - wu) + m[1] * wu, bot = m[LOGO_N] * (256 - wu) + m[LOGO_N + 1] * wu;
+          int k = (top * (256 - wv) + bot * wv) >> 16;
+          if (k) a = a + k - a * k / 255;
+        }
+      }
+      if (a) cv_blend(gx + x, gy + y, SPARK, a);
+    }
+  }
+}
+static void cloud(double cx, double cy, double fade) {  // about 300 x 145; (cx, cy) the middle of its base line
+  static col_t SKY = {15, 24, 44};  // fade in by color, not opacity: overlapping puffs would show seams
+  int ox = (int)lround(cx) - CLD_OX, oy = (int)lround(cy) - CLD_OY;
+  for (int k = 0; k < 2; k++) {  // a darker copy underneath for depth, then the cloud
+    const uint8_t *full = k ? CLOUD : CLOUD_SH;
+    uint8_t c[3];
+    for (int i = 0; i < 3; i++) c[i] = (uint8_t)(SKY[i] + (full[i] - SKY[i]) * fade);
+    for (int y = 0; y < CLD_H; y++)
+      for (int x = 0; x < CLD_W; x++) {
+        uint8_t a = cld_a[k][y * CLD_W + x];
+        if (a) cv_blend(ox + x, oy + y, c, a);
+      }
+  }
+}
+// The wordmark with a band of light sliding across it (sx: the band's x).
+static void text_shimmer(const face_t *f, int x, int base, const char *s, double sx) {
+  for (; *s; s++) {
+    const ui_glyph_t *g = &f->d->g[glyph_of((unsigned char)*s)];
+    if (f->a && *s != ' ')
+      for (int k = 0; k < g->w; k++) {
+        double b = clampd(1 - fabs(x + g->l + k - sx) / 70, 0, 1);
+        uint8_t c[3];
+        for (int i = 0; i < 3; i++) c[i] = (uint8_t)(INK[i] + (SPARK_HI[i] - INK[i]) * b);
+        for (int y = 0; y < f->d->h; y++) cv_blend(x + g->l + k, base - f->d->base + y, c, f->a[(size_t)y * f->aw + g->x + k]);
+      }
+    x += g->adv;
+  }
+}
+// After the first frame only the parts that change are repainted, each in its own box, and
+// only those boxes go to the screen (wf_rect): spark + cloud every frame, the wordmark while
+// it fades in or the light sweeps over it, the status line when its dots tick.
+static int splash_full = 1;  // next frame repaints the whole screen
+#define WF_RECTS 4
+static int wf_nrect, wf_rect[WF_RECTS][4];
+static void splash_bg(int x0, int y0, int x1, int y1) {  // the pages' background gradient
+  for (int y = y0; y < y1; y++) {
+    uint8_t c[3] = {(uint8_t)(17 - 6 * y / LH), (uint8_t)(28 - 11 * y / LH), (uint8_t)(50 - 18 * y / LH)};
+    cv_fill(x0, y, x1 - x0, 1, c);
+  }
+}
+static void splash_part(int x0, int y0, int x1, int y1) {
+  splash_bg(x0, y0, x1, y1);
+  if (wf_nrect < WF_RECTS) wf_rect[wf_nrect][0] = x0, wf_rect[wf_nrect][1] = y0, wf_rect[wf_nrect][2] = x1 - x0, wf_rect[wf_nrect][3] = y1 - y0, wf_nrect++;
+}
+static void layout_splash(void) {
+  double t = splash_t(), cx = LW / 2, base = 262;  // base: the cloud's flat bottom
+  static int last_word = -1, last_status = -1, last_button = -1;
+  int button_on = !splash_ip && t > 2.6;
+  if (L_draw) {
+    sprites_build();
+    wf_nrect = 0;
+    double wt = ease_out((t - 2.1) / 0.7), st = ease_out((t - 2.6) / 0.5);
+    double sweep = fmod(t - 2.3, 3.2) / 1.1;  // one pass of light every 3.2 s
+    int shimmer = t > 2.3 && sweep >= 0 && sweep <= 1;
+    // what the wordmark and status look like now: repaint them only when that changes
+    int word = wt <= 0 ? 0 : wt < 1 || shimmer ? (int)(t * 1000) : 1;
+    const char *msg = splash_ip ? "Loading the dashboard" : "Connecting to Wi-Fi";
+    int dots = (int)(t * 2.5) % 4, status = st <= 0 ? 0 : st < 1 ? (int)(t * 1000) : 2 + dots + 8 * splash_ip;
+    if (splash_full) splash_bg(0, 0, LW, LH), last_word = last_status = last_button = -1;
+    else splash_part((int)cx - 200, 16, (int)cx + 200, 290);  // spark and cloud (the cloud hangs to ~285)
+    // The spark: hidden behind the cloud, peeks (0.7 s), ducks (1.5 s), pops up (1.9 s), then turns and bobs.
+    double peek = 300 - 106 * ease_out((t - 0.7) / 0.5), duck = 20 * ease_out((t - 1.5) / 0.25);
+    double pop = ease_back((t - 1.9) / 0.9), sy = peek + duck - (peek + duck - 140) * pop;
+    if (t > 2.8) sy = 140 + 4 * sin((t - 2.8) * 1.6);
+    double wig = t < 1.5 ? 0.18 * sin(t * 14) * clampd((t - 0.8) * 3, 0, 1) : 0;  // a cheeky wiggle while peeking
+    double rot = wig + (t > 1.9 ? (t - 1.9) * 0.35 + 0.5 * ease_out((t - 1.9) / 0.9) : 0);
+    cv_clip_y = (int)base - 12;  // inside the cloud's body, above the dips between the puffs underneath
+    if (t > 0.6) spark(cx + 42, sy, rot);
+    cv_clip_y = LH;
+    cloud(cx - 16 + 10 * (1 - ease_out(t / 0.8)) + 3 * sin(t * 0.9), base, ease_out(t / 0.6));
+    if (word != last_word) {
+      if (!splash_full) splash_part((int)cx - 330, 290, (int)cx + 330, 398);
+      if (wt > 0) {
+        const char *name = "Claude Nine";
+        cv_alpha = (int)(255 * wt);
+        text_shimmer(&F_b76, (int)(cx - text_w(&F_b76, name) / 2), (int)(372 + 18 * (1 - wt)), name, shimmer ? cx - 330 + 660 * sweep : -999);
+      }
+      last_word = word;
+    }
+    if (status != last_status) {
+      if (!splash_full) splash_part((int)cx - 260, 402, (int)cx + 260, 440);
+      if (st > 0) {
+        cv_alpha = (int)(255 * st);
+        int w = text_w(&F_r24, msg);
+        text(&F_r24, (int)(cx - w / 2 - 24), 428, msg, SUB);
+        for (int i = 0; i < 3; i++) cv_disc(cx + w / 2 - 12 + i * 13, 421, 4, i < dots ? ACC : EDGE);
+      }
+      last_status = status;
+    }
+    cv_alpha = 255;
+    if (button_on != last_button && !splash_full) splash_part(LW / 2 - 160, 468, LW / 2 + 160, 548);
+  }
+  // Hit testing (L_draw 0) always; drawing only into a repainted box (redrawing over itself would
+  // darken its antialiased edges).
+  if (button_on && (!L_draw || splash_full || button_on != last_button)) button(LW / 2 - 150, 476, 300, 64, T_SPLASH, "Choose a network", &F_b24, 0);
+  if (L_draw) last_button = button_on;
 }
 
 static int layout(int mode, int online, int draw, int hx, int hy) {  // call with wf_mu held
@@ -754,38 +943,60 @@ static int layout(int mode, int online, int draw, int hx, int hy) {  // call wit
 // something to show; the includer blits wcv there and presents.
 static unsigned wf_shown_gen = ~0u;
 static int wf_shown_mode = -9, wf_shown_online = -1, wf_shown_tick = -1;
+// The canvases only exist while the splash or the Wi-Fi screen is up (main thread).
+static void wifi_release(void) {
+  free(wcv), free(wcv_prev);
+  wcv = wcv_prev = NULL;
+  sprites_free();
+}
+
 static int wifi_render(const uint8_t *bg, int bgw, int bgh, int online, int splash, int force, int *rx, int *ry, int *rw, int *rh) {
+  if (!wcv && !(wcv = malloc((size_t)LW * LH * 3))) return 0;
+  if (!wcv_prev && !splash) wcv_prev = malloc((size_t)LW * LH * 3), force = 1;
   pthread_mutex_lock(&wf_mu);
   int mode = splash ? -1 : wf.mode, on = online && bg && bgw == LW && bgh == LH;
-  int tick = mode < 0 || mode == WS_JOIN ? (int)(now_s() * 2.5) : 0;
+  // The splash animates (~20 frames a second while it moves); the join screen's dots tick slower.
+  // Splash: 60 fps through the intro, then 30 for the slow turn and bob (the pan waits for vsync).
+  int tick = mode < 0 ? (int)(splash_t() < 4.2 ? splash_t() * 60 : 4.2 * 60 + (splash_t() - 4.2) * 30) : mode == WS_JOIN ? (int)(now_s() * 2.5) : 0;
   if (!force && wf.gen == wf_shown_gen && mode == wf_shown_mode && on == wf_shown_online && tick == wf_shown_tick) {
     pthread_mutex_unlock(&wf_mu);
     return 0;
   }
-  if (on) memcpy(wcv, bg, (size_t)LW * LH * 3);
+  int full = force || mode != wf_shown_mode || (mode >= 0 && !wcv_prev);
+  splash_full = full;
+  if (mode < 0) {}  // the splash repaints its own background (only its box, after the first frame)
+  else if (on) memcpy(wcv, bg, (size_t)LW * LH * 3);
   else cv_fill(0, 0, LW, LH, BG0);
   layout(mode, on, 1, -1, -1);
   wf_shown_gen = wf.gen, wf_shown_mode = mode, wf_shown_online = on, wf_shown_tick = tick;
   pthread_mutex_unlock(&wf_mu);
-  int x0 = LW, y0 = LH, x1 = 0, y1 = 0;
-  if (force || !wcv_prev) {
+  if (mode < 0 && !full) return wf_nrect > 0;  // the splash's boxes are in wf_rect; wcv_prev isn't needed
+  wf_nrect = 0;
+  int x0 = LW, y0 = LH, x1 = 0, y1 = 0, sx0 = 0, sx1 = LW, sy0 = 0, sy1 = LH;
+  if (full) {
     x0 = y0 = 0, x1 = LW, y1 = LH;
   } else {
-    for (int y = 0; y < LH; y++) {
-      const uint8_t *a = wcv + (size_t)y * LW * 3, *b = wcv_prev + (size_t)y * LW * 3;
-      if (!memcmp(a, b, (size_t)LW * 3)) continue;
-      int l = 0, r = LW * 3 - 1;
+    for (int y = sy0; y < sy1; y++) {
+      const uint8_t *a = wcv + ((size_t)y * LW + sx0) * 3, *b = wcv_prev + ((size_t)y * LW + sx0) * 3;
+      size_t n = (size_t)(sx1 - sx0) * 3;
+      if (!memcmp(a, b, n)) continue;
+      int l = 0, r = (int)n - 1;
       while (a[l] == b[l]) l++;
       while (a[r] == b[r]) r--;
-      if (l / 3 < x0) x0 = l / 3;
-      if (r / 3 + 1 > x1) x1 = r / 3 + 1;
+      if (sx0 + l / 3 < x0) x0 = sx0 + l / 3;
+      if (sx0 + r / 3 + 1 > x1) x1 = sx0 + r / 3 + 1;
       if (y < y0) y0 = y;
       y1 = y + 1;
     }
   }
-  if (wcv_prev) memcpy(wcv_prev, wcv, (size_t)LW * LH * 3);
+  if (wcv_prev) {
+    if (full) memcpy(wcv_prev, wcv, (size_t)LW * LH * 3);
+    else
+      for (int y = y0; y < y1; y++) memcpy(wcv_prev + ((size_t)y * LW + x0) * 3, wcv + ((size_t)y * LW + x0) * 3, (size_t)(x1 - x0) * 3);
+  }
   if (x1 <= x0) return 0;
   *rx = x0, *ry = y0, *rw = x1 - x0, *rh = y1 - y0;
+  wf_rect[0][0] = x0, wf_rect[0][1] = y0, wf_rect[0][2] = x1 - x0, wf_rect[0][3] = y1 - y0, wf_nrect = 1;
   return 1;
 }
 

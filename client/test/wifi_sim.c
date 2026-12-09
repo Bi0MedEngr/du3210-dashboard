@@ -106,12 +106,19 @@ int main(int argc, char **argv) {
   wifi_init();
   // splash
   int x, y, w, h;
-  splash_ip = 0;
-  wifi_render(NULL, 0, 0, 0, 1, 1, &x, &y, &w, &h);
   FILE *f;
   char p[512];
-  snprintf(p, sizeof p, "%s/0_splash.ppm", outdir);
-  f = fopen(p, "wb"), fprintf(f, "P6\n%d %d\n255\n", LW, LH), fwrite(wcv, 1, (size_t)LW * LH * 3, f), fclose(f);
+  // the boot animation: frames every 0.1 s (SPLASH_FRAMES=1 for all of them, else a few)
+  static const double keys[] = {0.3, 1.0, 1.3, 1.7, 2.2, 2.6, 3.4, 4.0};
+  int nall = getenv("SPLASH_FRAMES") ? 100 : (int)(sizeof keys / sizeof keys[0]);
+  for (int i = 0; i < nall; i++) {
+    splash_fake_t = getenv("SPLASH_FRAMES") ? i * 0.05 : keys[i];
+    splash_ip = splash_fake_t > 3.8;
+    wifi_render(NULL, 0, 0, 0, 1, 1, &x, &y, &w, &h);
+    snprintf(p, sizeof p, "%s/0_splash_%03d.ppm", outdir, (int)(splash_fake_t * 20 + 0.5));
+    f = fopen(p, "wb"), fprintf(f, "P6\n%d %d\n255\n", LW, LH), fwrite(wcv, 1, (size_t)LW * LH * 3, f), fclose(f);
+  }
+  splash_fake_t = -1;
 
   wifi_open(1, 1);
   shot("1_list_scanning");

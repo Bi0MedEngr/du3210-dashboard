@@ -24,11 +24,13 @@
 #include <ifaddrs.h>
 #include <arpa/inet.h>
 #include <signal.h>
+#include <sys/wait.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
@@ -171,6 +173,19 @@ static void blit_rgb(const uint8_t *img, int w, int h) {
 }
 
 static void blit_part(const uint8_t *img, int x0, int y0, int w, int h) {  // a rectangle of a LWxLH image
+  const struct fb_var_screeninfo *v = &fb.v;
+  if (fb.rot == 0 && v->bits_per_pixel == 32 && sw_dim >= 256 && g2d_swizzle <= 0 && v->red.length == 8 && v->green.length == 8 &&
+      v->blue.length == 8 && x0 >= 0 && y0 >= 0 && x0 + w <= (int)v->xres && y0 + h <= (int)v->yres) {
+    // The mirror's case, straight rows: the splash copies ~200k pixels a frame at 60 fps.
+    uint32_t a = v->transp.length ? ((1u << v->transp.length) - 1) << v->transp.offset : 0;
+    int ro = v->red.offset, go = v->green.offset, bo = v->blue.offset;
+    for (int y = y0; y < y0 + h; y++) {
+      const uint8_t *s = img + ((size_t)y * LW + x0) * 3;
+      uint32_t *d = (uint32_t *)(fb.vis + (size_t)y * fb.f.line_length) + x0;
+      for (int x = 0; x < w; x++, s += 3) d[x] = (uint32_t)s[0] << ro | (uint32_t)s[1] << go | (uint32_t)s[2] << bo | a;
+    }
+    return;
+  }
   for (int y = y0; y < y0 + h; y++) {
     const uint8_t *s = img + ((size_t)y * LW + x0) * 3;
     for (int x = x0; x < x0 + w; x++, s += 3) plot(x, y, pack(s[0], s[1], s[2]));
@@ -216,6 +231,7 @@ static void fix_layer_window(void) {
 // unrotated: the panel shows the fb clipped to its top 600 lines (the striped picture).
 // DASH_PRESENT: dirty (default), stock (dirty + the stock app's fb cache ioctls),
 // pan, put, none.
+static int present_rect[4];  // x,y,w,h for the next present() only; w 0 = the whole screen
 static void present(void) {
   const char *m = getenv("DASH_PRESENT");
   if (!m) m = "dirty";
@@ -231,6 +247,10 @@ static void present(void) {
     const char *d = getenv("DASH_DIRTY");
     if (!d || !*d) {
       v.reserved[0] = 0, v.reserved[1] = 0, v.reserved[2] = fb.v.xres, v.reserved[3] = fb.v.yres;
+      if (present_rect[2] > 0) {  // only this part changed: the kernel rotates just that (the splash: ~2 ms instead of ~7)
+        for (int i = 0; i < 4; i++) v.reserved[i] = (unsigned)present_rect[i];
+        present_rect[2] = 0;
+      }
       if (ioctl(fb.fd, FBIOPAN_DISPLAY, &v)) logf_("pan: %s", strerror(errno));
       return;
     }
@@ -277,9 +297,16 @@ static int parse_url(const char *u) {
 
 static char key_q[80];  // "&key=..." from DASH_KEY, or empty
 
+// Conditional page fetches (this thread only): send req_inm as If-None-Match; a 304 answer
+// returns NULL with resp_304 set, and a 200's ETag lands in resp_etag.
+static __thread const char *req_inm;
+static __thread char resp_etag[24];
+static __thread int resp_304;
+
 // GET path from h:pt (timeout in s); returns body (malloc'd) and its length, or NULL.
 // GET, or POST when body is given (text/plain).
 static uint8_t *http_req(const char *h, const char *pt, const char *path, const char *body, size_t bodylen, size_t *outlen, int timeout) {
+  resp_304 = 0, resp_etag[0] = 0;
   struct addrinfo hints = {.ai_family = AF_INET, .ai_socktype = SOCK_STREAM}, *ai = NULL;
   int e = getaddrinfo(h, pt, &hints, &ai);
   if (e) return logf_("dns %s: %s", h, gai_strerror(e)), NULL;
@@ -294,10 +321,11 @@ static uint8_t *http_req(const char *h, const char *pt, const char *path, const 
     return NULL;
   }
   freeaddrinfo(ai);
-  char req[1024], extra[96] = "";
+  char req[1024], extra[160] = "";
   // The key goes on Worker pages and actions, not on the radar frames (shared edge cache).
   int keyed = *key_q && strncmp(path, "/radar/", 7);
   if (body) snprintf(extra, sizeof extra, "Content-Type: text/plain\r\nContent-Length: %zu\r\n", bodylen);
+  else if (req_inm && *req_inm) snprintf(extra, sizeof extra, "If-None-Match: %s\r\n", req_inm);
   int n = snprintf(req, sizeof req,
                    "%s %s%s%s HTTP/1.0\r\nHost: %s\r\nUser-Agent: du3210-dash/1\r\nAccept: */*\r\n%sConnection: close\r\n\r\n",
                    body ? "POST" : "GET", path, keyed ? (strchr(path, '?') ? "" : "?") : "", keyed ? (strchr(path, '?') ? key_q : key_q + 1) : "", h, extra);
@@ -306,6 +334,7 @@ static uint8_t *http_req(const char *h, const char *pt, const char *path, const 
   if (body && bodylen && write(s, body, bodylen) != (ssize_t)bodylen) return logf_("send failed"), close(s), NULL;
   size_t cap = 256 << 10, len = 0;
   uint8_t *buf = malloc(cap);
+  int eof = 0;  // the server closed the connection: the whole answer is here
   for (;;) {
     if (len == cap) {
       if (cap >= MAX_BODY) break;
@@ -313,11 +342,17 @@ static uint8_t *http_req(const char *h, const char *pt, const char *path, const 
       buf = realloc(buf, cap);
     }
     ssize_t r = read(s, buf + len, cap - len);
+    if (r == 0) eof = 1;
     if (r <= 0) break;
     len += r;
   }
   close(s);
   uint8_t *hdr_end = memmem(buf, len, "\r\n\r\n", 4);
+  if (hdr_end && len >= 12 && !memcmp(buf + 9, "304", 3)) {  // unchanged since req_inm
+    resp_304 = 1;
+    free(buf);
+    return NULL;
+  }
   if (!hdr_end || len < 12 || memcmp(buf + 9, "200", 3)) {
     logf_("http %s: bad response (%zu bytes) %.12s", path, len, (char *)buf);
     free(buf);
@@ -326,6 +361,26 @@ static uint8_t *http_req(const char *h, const char *pt, const char *path, const 
   size_t hl = hdr_end + 4 - buf;
   int chunked = memmem(buf, hl, "chunked", 7) != NULL;
   size_t blen = len - hl;
+  // A read timeout or a dropped connection used to pass a partial body as the whole thing
+  // (cut-off PNGs, a layout missing its last rows). Insist on Content-Length when sent, and
+  // otherwise on the server closing the connection.
+  long clen = -1;
+  for (const char *q = (const char *)buf; q && q < (const char *)hdr_end; q = memchr(q, '\n', (const char *)hdr_end - q)) {
+    while (q < (const char *)hdr_end && (*q == '\n' || *q == '\r')) q++;
+    if (!strncasecmp(q, "Content-Length:", 15)) clen = strtol(q + 15, NULL, 10);
+    else if (!strncasecmp(q, "ETag:", 5)) {
+      const char *v = q + 5;
+      while (*v == ' ') v++;
+      size_t vl = strcspn(v, "\r\n");
+      if (vl < sizeof resp_etag) memcpy(resp_etag, v, vl), resp_etag[vl] = 0;
+    }
+  }
+  if (clen >= 0 ? (size_t)clen > blen : !eof) {
+    logf_("http %s: cut off (%zu of %ld bytes)", path, blen, clen);
+    free(buf);
+    return NULL;
+  }
+  if (clen >= 0) blen = clen;
   memmove(buf, buf + hl, blen);
   if (chunked) {  // HTTP/1.0 shouldn't be chunked, but be safe
     size_t r = 0, w = 0;
@@ -426,19 +481,20 @@ static char *logs_body(size_t *outlen) {
 }
 
 // ---------------------------------------------------------------- tap layout
-#define MAXT 96
+#define MAXT 160
 typedef struct { int x, y, w, h; char page[40], only[24]; } tap_t;  // only: active on that page
 static tap_t taps[MAXT];
 static int ntaps;
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;  // guards taps and the fetch state below
 static struct { char page[24]; int s; } refresh_hint[8];  // per-page refresh, from the layout
 static int nhints;
+static int prefetch_s = 300;  // refresh of pages not on screen; "! prefetch SECONDS" in the layout
 static char launch_host[48], launch_port[8];  // the Mac running the launch pad helper (from the layout)
 static int launch_icon = 0, launch_icon_top = 0;  // icon box in a launch cell (flash); 0 = the whole cell
 
 static void load_layout(void) {
   size_t n;
-  char *b = (char *)http_get("/layout.txt?v=7", &n);
+  char *b = (char *)http_get("/layout.txt?v=8", &n);
   if (!b) return;
   b = realloc(b, n + 1);
   b[n] = 0;
@@ -449,7 +505,9 @@ static void load_layout(void) {
   for (char *line = strtok_r(b, "\n", &save); line && k < MAXT; line = strtok_r(NULL, "\n", &save)) {
     if (line[0] == '!') {  // "! refresh PAGE SECONDS" or "! launch IP PORT"
       char lh[48], lp[8];
+      int pf;
       if (nh < 8 && sscanf(line, "! refresh %23s %d", hint[nh].page, &hint[nh].s) == 2 && hint[nh].s >= 2) nh++;
+      else if (sscanf(line, "! prefetch %d", &pf) == 1 && pf >= 30) prefetch_s = pf;
       else if (sscanf(line, "! launchicon %d %d", &launch_icon, &launch_icon_top) == 2) continue;
       else if (sscanf(line, "! launch %47s %7s", lh, lp) == 2 && strspn(lh, "0123456789.") == strlen(lh) && strspn(lp, "0123456789") == strlen(lp)) {
         pthread_mutex_lock(&mu);
@@ -753,7 +811,14 @@ typedef struct {
   int w, h;
   double at, retry;  // last good fetch; no new attempt before retry
   unsigned gen;
+  char etag[24];  // the Worker's tag for rgb: an unchanged page comes back as a 304
+  // Memory (128 MB): every page keeps its PNG (~75-230 KB); only the KEEP_RGB most recently
+  // shown also stay decoded (2.9 MB each). A page decodes again in ~70 ms when shown.
+  uint8_t *png;
+  size_t pnglen;
+  double used;  // last shown
 } page_t;
+#define KEEP_RGB 3
 static page_t pages[MAXT];
 static int npages, kick, refresh_s = 30;
 static char pending_act[240];  // "act:" tap (an action name) or a list pick (a path), for the fetch thread
@@ -775,6 +840,28 @@ static page_t *page_slot(const char *name) {  // call with mu held
   return p;
 }
 
+// The page on screen must be decoded; past KEEP_RGB decoded pages, drop the least recently
+// shown (its PNG stays). Call with mu held.
+static void page_hot(page_t *p, double t) {
+  if (!p->rgb && p->png) {
+    int w, h, c;
+    p->rgb = stbi_load_from_memory(p->png, (int)p->pnglen, &w, &h, &c, 3);
+    if (p->rgb) p->w = w, p->h = h, p->gen++;
+  }
+  p->used = t;
+  for (;;) {
+    page_t *lru = NULL;
+    int n = 0;
+    for (int i = 0; i < npages; i++)
+      if (pages[i].rgb) {
+        n++;
+        if (&pages[i] != p && pages[i].png && (!lru || pages[i].used < lru->used)) lru = &pages[i];
+      }
+    if (n <= KEEP_RGB || !lru) break;
+    free(lru->rgb), lru->rgb = NULL;
+  }
+}
+
 static int list_mode;  // Music list: 0 the playing playlist's tracks, 1 the user's playlists (guarded by mu)
 
 static int fetch_page(const char *name) {
@@ -785,10 +872,15 @@ static int fetch_page(const char *name) {
   pthread_mutex_unlock(&mu);
   // radar=0: the client draws the radar map and frames itself (see radar_fetch).
   // wifi=1: this client has the Wi-Fi screen (Settings shows its tab).
-  snprintf(path, sizeof path, "/?page=%s%s%s&wifi=1%s", name, strcmp(name, "radar") ? "" : "&radar=0",
+  snprintf(path, sizeof path, "/?page=%s%s%s&wifi=1&games=1%s", name, strcmp(name, "radar") ? "" : "&radar=0",
            strcmp(name, "music") ? (strcmp(name, "logs") ? "" : "&lines=1") : pls ? "&np=1&list=playlists" : "&np=1", q);
   size_t n;
   uint8_t *png;
+  char inm[24] = "";
+  pthread_mutex_lock(&mu);
+  page_t *had = page_slot(name);
+  if (had->png) snprintf(inm, sizeof inm, "%s", had->etag);
+  pthread_mutex_unlock(&mu);
   if (!strcmp(name, "logs")) {
     size_t bl;
     char *body = logs_body(&bl);
@@ -796,17 +888,31 @@ static int fetch_page(const char *name) {
     if (png) logs_lines_fetch(body, bl);
     free(body);
   } else {
+    req_inm = inm;
     png = http_get(path, &n);
+    req_inm = NULL;
+  }
+  if (!png && resp_304) {  // the page on hand is still current
+    pthread_mutex_lock(&mu);
+    page_t *p = page_slot(name);
+    if (p->png) p->at = now_s(), p->retry = 0;
+    pthread_mutex_unlock(&mu);
+    return 0;
   }
   if (!png) return -1;
+  char tag[24];
+  snprintf(tag, sizeof tag, "%s", resp_etag);
   int w, h, c;
-  uint8_t *rgb = stbi_load_from_memory(png, (int)n, &w, &h, &c, 3);
-  free(png);
-  if (!rgb) return logf_("%s: png decode failed (%zu bytes)", name, n), -1;
+  uint8_t *rgb = stbi_load_from_memory(png, (int)n, &w, &h, &c, 3);  // also proves the PNG whole
+  if (!rgb) return free(png), logf_("%s: png decode failed (%zu bytes)", name, n), -1;
   pthread_mutex_lock(&mu);
   page_t *p = page_slot(name);
-  free(p->rgb);
+  int hot = p->rgb || !strcmp(name, want);  // decoded now, or on screen: keep it decoded
+  free(p->rgb), free(p->png);
+  if (!hot) free(rgb), rgb = NULL;
+  p->png = png, p->pnglen = n;
   p->rgb = rgb, p->w = w, p->h = h, p->at = now_s(), p->retry = 0, p->gen++;
+  snprintf(p->etag, sizeof p->etag, "%s", tag);
   pthread_mutex_unlock(&mu);
   return 0;
 }
@@ -1287,9 +1393,15 @@ static void list_switch(int mode) {
 // Each frame is NOAA's transparent reflectivity PNG for the box, composited over the
 // basemap here; labels.png holds one time label per frame, stacked.
 #define RMAX 16
-typedef struct { char path[112]; uint8_t *rgb; } rframe_t;
+// Memory: a frame is NOAA's overlay, mostly transparent, kept run-length encoded over its own
+// palette (rle: per pixel run "count, index", index 0 = clear; rows[y] = offset of row y), and
+// composited over the one basemap into one scratch frame when painted. ~3.6 MB instead of
+// ~18 MB of composited RGB frames.
+typedef struct { char path[112]; uint8_t *rgb; uint32_t *rows; uint8_t pal[256][4]; } rframe_t;  // rgb = the RLE bytes
 static struct {
   int g[5], n, lw, lh;
+  uint8_t *base, *scratch;  // basemap RGB, and the frame being shown (both g[2] x g[3])
+  int scratch_of;           // frame index in scratch, or -1
   rframe_t fr[RMAX];
   uint8_t *labels;  // RGBA, lw x lh*n
   double at, retry;
@@ -1307,8 +1419,42 @@ static uint8_t *get_png(const char *path, int want_c, int *w, int *h) {
   return img;
 }
 
+// RGBA overlay -> RLE over a palette (0 = transparent). NULL if it has > 255 colors.
+static int rle_encode(const uint8_t *f, int w, int h, rframe_t *fr) {
+  int np = 1;
+  memset(fr->pal, 0, sizeof fr->pal);
+  size_t cap = 4096, len = 0;
+  uint8_t *out = malloc(cap);
+  fr->rows = malloc(sizeof *fr->rows * h);
+  for (int y = 0; y < h; y++) {
+    fr->rows[y] = (uint32_t)len;
+    for (int x = 0; x < w;) {
+      const uint8_t *px = f + ((size_t)y * w + x) * 4;
+      int idx = 0;
+      if (px[3]) {
+        for (idx = 1; idx < np && memcmp(fr->pal[idx], px, 4); idx++) {}
+        if (idx == np) {
+          if (np == 256) return free(out), free(fr->rows), fr->rows = NULL, -1;
+          memcpy(fr->pal[np++], px, 4);
+        }
+      }
+      int run = 1;
+      while (x + run < w && run < 255) {
+        const uint8_t *q = px + run * 4;
+        if (idx ? memcmp(q, fr->pal[idx], 4) : q[3] != 0) break;
+        run++;
+      }
+      if (len + 2 > cap) out = realloc(out, cap *= 2);
+      out[len++] = (uint8_t)run, out[len++] = (uint8_t)idx;
+      x += run;
+    }
+  }
+  fr->rgb = realloc(out, len ? len : 1);
+  return 0;
+}
+
 static void radar_fetch(void) {
-  static uint8_t *base;  // fetch thread only
+  static uint8_t *base;  // fetch thread's copy of the basemap (rad.base is the same pointer)
   static char base_path[112];
   static int bw, bh;
   double t0 = now_s();
@@ -1339,10 +1485,13 @@ static void radar_fetch(void) {
   free(txt);
   if (!nf || !*bpath) return (void)logf_("radar.txt: no frames");
   if (!base || strcmp(bpath, base_path)) {
-    free(base);
-    base = get_png(bpath, 3, &bw, &bh);
-    snprintf(base_path, sizeof base_path, "%s", base ? bpath : "");
-    if (!base) return;
+    uint8_t *nb = get_png(bpath, 3, &bw, &bh);
+    if (!nb) return;
+    pthread_mutex_lock(&mu);
+    free(rad.base), free(rad.scratch);
+    rad.base = base = nb, rad.scratch = NULL, rad.scratch_of = -1;
+    pthread_mutex_unlock(&mu);
+    snprintf(base_path, sizeof base_path, "%s", bpath);
   }
   if (bw != g[2] || bh != g[3]) return (void)logf_("radar: basemap %dx%d, box %dx%d", bw, bh, g[2], g[3]);
   int lw = 0, lh = 0;
@@ -1363,24 +1512,25 @@ static void radar_fetch(void) {
     uint8_t *f = get_png(fpath[i], 4, &w, &h);
     if (!f || w != g[2] || h != g[3]) {
       free(f);
-      for (int k = 0; k < i; k++) free(nfr[k].rgb);
+      for (int k = 0; k < i; k++) free(nfr[k].rgb), free(nfr[k].rows);
       free(labels);
       return (void)logf_("radar: frame %s failed", fpath[i]);
     }
-    uint8_t *o = malloc((size_t)w * h * 3);
-    for (size_t p = 0; p < (size_t)w * h; p++) {
-      const uint8_t *s = f + p * 4, *b = base + p * 3;
-      for (int k = 0; k < 3; k++) o[p * 3 + k] = (uint8_t)((b[k] * (255 - s[3]) + s[k] * s[3] + 127) / 255);
-    }
+    int bad_pal = rle_encode(f, w, h, &nfr[i]);
     free(f);
-    nfr[i].rgb = o;
+    if (bad_pal) {
+      for (int k = 0; k < i; k++) free(nfr[k].rgb), free(nfr[k].rows);
+      free(labels);
+      return (void)logf_("radar: frame %s has too many colors", fpath[i]);
+    }
     fetched++;
   }
   pthread_mutex_lock(&mu);
   for (int i = 0; i < nf; i++)
     for (int j = 0; !nfr[i].rgb && j < rad.n; j++)
-      if (rad.fr[j].rgb && !strcmp(rad.fr[j].path, nfr[i].path)) nfr[i].rgb = rad.fr[j].rgb, rad.fr[j].rgb = NULL;
-  for (int j = 0; j < rad.n; j++) free(rad.fr[j].rgb);
+      if (rad.fr[j].rgb && !strcmp(rad.fr[j].path, nfr[i].path)) nfr[i] = rad.fr[j], rad.fr[j].rgb = NULL, rad.fr[j].rows = NULL;
+  for (int j = 0; j < rad.n; j++) free(rad.fr[j].rgb), free(rad.fr[j].rows);
+  rad.scratch_of = -1;
   free(rad.labels);
   memcpy(rad.g, g, sizeof g);
   memcpy(rad.fr, nfr, sizeof nfr);
@@ -1392,9 +1542,31 @@ static void radar_fetch(void) {
 
 // Paint radar frame i (call with mu held): the frame, its time label and a progress bar.
 static void radar_paint(int i) {
-  if (i < 0 || i >= rad.n || !rad.fr[i].rgb) return;
+  if (i < 0 || i >= rad.n || !rad.fr[i].rgb || !rad.base) return;
   const int *g = rad.g;
-  const uint8_t *f = rad.fr[i].rgb;
+  if (!rad.scratch) rad.scratch = malloc((size_t)g[2] * g[3] * 3), rad.scratch_of = -1;
+  if (!rad.scratch) return;
+  if (rad.scratch_of != i) {  // basemap + this frame's overlay
+    const rframe_t *fr = &rad.fr[i];
+    for (int y = 0; y < g[3]; y++) {
+      const uint8_t *r = fr->rgb + fr->rows[y];
+      uint8_t *o = rad.scratch + (size_t)y * g[2] * 3;
+      const uint8_t *b = rad.base + (size_t)y * g[2] * 3;
+      for (int x = 0; x < g[2];) {
+        int run = r[0], idx = r[1];
+        r += 2;
+        if (!idx) memcpy(o + x * 3, b + x * 3, (size_t)run * 3);
+        else {
+          const uint8_t *c = fr->pal[idx];
+          for (int k = x; k < x + run; k++)
+            for (int ch = 0; ch < 3; ch++) o[k * 3 + ch] = (uint8_t)((b[k * 3 + ch] * (255 - c[3]) + c[ch] * c[3] + 127) / 255);
+        }
+        x += run;
+      }
+    }
+    rad.scratch_of = i;
+  }
+  const uint8_t *f = rad.scratch;
   int r = g[4] > 0 && g[4] * 2 < g[3] ? g[4] : 0;
   for (int y = 0; y < g[3]; y++) {
     int in = 0;  // rounded corners: leave the page's pixels outside the arc
@@ -1411,7 +1583,7 @@ static void radar_paint(int i) {
     for (int y = 0; y < rad.lh; y++)
       for (int x = 0; x < rad.lw; x++, L += 4) {
         if (!L[3]) continue;
-        const uint8_t *b = rad.fr[i].rgb + ((size_t)(ly - g[1] + y) * g[2] + (lx - g[0] + x)) * 3;
+        const uint8_t *b = rad.scratch + ((size_t)(ly - g[1] + y) * g[2] + (lx - g[0] + x)) * 3;
         uint8_t c[3];
         for (int k = 0; k < 3; k++) c[k] = (uint8_t)((b[k] * (255 - L[3]) + L[k] * L[3] + 127) / 255);
         plot(lx + x, ly + y, pack(c[0], c[1], c[2]));
@@ -1427,6 +1599,44 @@ static void radar_paint(int i) {
 // ---------------------------------------------------------------- fetch thread
 static pthread_cond_t wake = PTHREAD_COND_INITIALIZER;
 static int bad;  // the page on screen could not be fetched
+
+// Games (Settings > Games): SD dash/games/NAME.sh starts a game that takes over the screen
+// and grabs the touch panel (games/common/pad.c); the dashboard waits, then redraws.
+#define GAMES_DIR "/mnt/extsd/dash/games"
+static void run_game(const char *name) {
+  char sh[96];
+  if (strspn(name, "abcdefghijklmnopqrstuvwxyz0123456789") != strlen(name) || strlen(name) > 24) return;
+  snprintf(sh, sizeof sh, GAMES_DIR "/%s.sh", name);
+  if (access(sh, R_OK)) {
+    logf_("game %s: %s not found (is the SD card in?)", name, sh);
+    return;
+  }
+  logf_("game %s: starting", name);
+  // 128 MB: drop the decoded pages and radar frames (~50 MB) so the game has room; they're
+  // fetched again afterwards. Without this the OOM killer took the dashboard (DOSBox).
+  pthread_mutex_lock(&mu);
+  for (int i = 0; i < npages; i++) free(pages[i].rgb), pages[i].rgb = NULL;  // the PNGs stay
+  free(rad.scratch), rad.scratch = NULL, rad.scratch_of = -1;  // the small RLE frames stay
+  pthread_mutex_unlock(&mu);
+  pid_t pid = fork();
+  if (pid == 0) {
+    setpriority(PRIO_PROCESS, 0, 0);
+    FILE *oom = fopen("/proc/self/oom_score_adj", "w");  // if memory still runs out, the game goes, not us
+    if (oom) fputs("900", oom), fclose(oom);
+    execl("/bin/sh", "sh", sh, (char *)NULL);
+    _exit(127);
+  }
+  int st = 0;
+  if (pid > 0) waitpid(pid, &st, 0);
+  logf_("game %s: ended (%d)", name, WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+  pthread_mutex_lock(&mu);
+  kick = 1;
+  pthread_cond_signal(&wake);
+  pthread_mutex_unlock(&mu);
+  struct pollfd pf = {.fd = ts.fd, .events = POLLIN};  // drop touches queued meanwhile
+  struct input_event ev[32];
+  while (ts.fd >= 0 && poll(&pf, 1, 0) > 0 && read(ts.fd, ev, sizeof ev) > 0) {}
+}
 
 static void *fetcher(void *arg) {
   (void)arg;
@@ -1444,7 +1654,7 @@ static void *fetcher(void *arg) {
       if (*pending_act) job = 5;
       else if (*pending_launch) job = 9;
       else if (*pending_move) job = 10;
-      else if (kick || (t >= p->retry && (!p->rgb || t - p->at >= page_refresh(cur)))) job = 1;
+      else if (kick || (t >= p->retry && (!p->png || t - p->at >= page_refresh(cur)))) job = 1;
       else if (!strcmp(cur, "music") && (tile = list_missing_tile()) >= 0) job = 6;
       else if (!strcmp(cur, "music") && *lst.digits_path && !lst.digits && t >= lst.np_due) job = 7;
       else if (!strcmp(cur, "music") && p->rgb && t >= lst.np_due) job = 8;
@@ -1454,8 +1664,9 @@ static void *fetcher(void *arg) {
         for (int i = 0; i < ntaps && !*other; i++) {
           if (strchr(taps[i].page, ':')) continue;  // an action (set:, act:, launch:...), not a page
           if (!strcmp(taps[i].page, "logs") || !strcmp(taps[i].page, "wifi")) continue;  // only worth fetching while on screen
+          if (!strcmp(taps[i].page, "back")) continue;  // the cog closing Settings, not a page
           page_t *q = page_slot(taps[i].page);
-          if (strcmp(q->name, cur) && t >= q->retry && (!q->rgb || t - q->at >= 60)) snprintf(other, sizeof other, "%s", q->name);
+          if (strcmp(q->name, cur) && t >= q->retry && (!q->png || t - q->at >= prefetch_s)) snprintf(other, sizeof other, "%s", q->name);
         }
         if (*other) job = 3;
       }
@@ -1513,7 +1724,7 @@ static void *fetcher(void *arg) {
     } else if (job == 3) {
       int stale = 0;  // pages emptied by a setting change (font): refill them back to back
       pthread_mutex_lock(&mu);
-      for (int i = 0; i < npages; i++) stale |= pages[i].rgb && pages[i].at == 0;
+      for (int i = 0; i < npages; i++) stale |= pages[i].png && pages[i].at == 0;
       pthread_mutex_unlock(&mu);
       prefetch_at = now_s() + (stale ? 0.2 : 8);
       if (fetch_page(other)) {
@@ -1577,6 +1788,8 @@ static const char *tap_page_locked(int x, int y, const char *cur, char *out, siz
 }
 
 // ---------------------------------------------------------------- main
+static int spl_n, spl_drew;
+static double spl_first, spl_last, spl_gap, spl_r, spl_b, spl_p;
 int main(int argc, char **argv) {
   signal(SIGPIPE, SIG_IGN);
   setvbuf(stderr, NULL, _IOLBF, 0);
@@ -1628,15 +1841,16 @@ int main(int argc, char **argv) {
     double t = now_s();
     pthread_mutex_lock(&mu);
     page_t *p = page_slot(page);
+    page_hot(p, t);
     int on_radar = !strcmp(page, "radar"), on_music = !strcmp(page, "music"), on_launch = !strcmp(page, "launch");
     int on_logs = !strcmp(page, "logs");
-    int on_wifi = !strcmp(page, "wifi"), splash = !ever_shown && !on_wifi && !p->rgb, wifi_bg = on_wifi && p->rgb && has_ip;
+    int on_wifi = !strcmp(page, "wifi"), splash = !ever_shown && !on_wifi && (!p->rgb || splash_t() < SPLASH_MIN), wifi_bg = on_wifi && p->rgb && has_ip;
     if (t >= ip_check) {
       has_ip = net_has_ip(), ip_check = t + 1;
       if (has_ip) ip_seen = t;
     }
     if (!on_wifi && t - ip_seen >= (ever_shown ? 60 : 45)) {  // no Wi-Fi: open the setup screen
-      if (strcmp(page, "settings") && strcmp(page, "logs")) snprintf(back_page, sizeof back_page, "%s", page);
+      if (strcmp(page, "settings") && strcmp(page, "logs") && strcmp(page, "games")) snprintf(back_page, sizeof back_page, "%s", page);
       snprintf(page, sizeof page, "wifi"), snprintf(want, sizeof want, "wifi");
       kick = 1, bad = 0, need = 1, ip_seen = t;
       pthread_cond_signal(&wake);
@@ -1705,11 +1919,37 @@ int main(int argc, char **argv) {
     if (on_wifi || splash) {
       int rx, ry, rw, rh;
       splash_ip = has_ip;
-      if (wifi_render(on_wifi ? p->rgb : NULL, p->w, p->h, wifi_bg, splash, need || (on_wifi && p->gen != shown_gen), &rx, &ry, &rw, &rh))
-        blit_part(wcv, rx, ry, rw, rh), present();
+      double t0 = now_s();
+      spl_drew = 0;
+      if (wifi_render(on_wifi ? p->rgb : NULL, p->w, p->h, wifi_bg, splash, need || (on_wifi && p->gen != shown_gen), &rx, &ry, &rw, &rh)) {
+        double t1 = now_s();
+        int ux0 = LW, uy0 = LH, ux1 = 0, uy1 = 0;
+        for (int k = 0; k < wf_nrect; k++) {
+          int *r = wf_rect[k];
+          blit_part(wcv, r[0], r[1], r[2], r[3]);
+          if (r[0] < ux0) ux0 = r[0];
+          if (r[1] < uy0) uy0 = r[1];
+          if (r[0] + r[2] > ux1) ux1 = r[0] + r[2];
+          if (r[1] + r[3] > uy1) uy1 = r[1] + r[3];
+        }
+        if (splash && wf_nrect && fb.rot == 0 && !getenv("DASH_SPLASH_FULL"))  // one pan: each waits for a refresh
+          present_rect[0] = ux0, present_rect[1] = uy0, present_rect[2] = ux1 - ux0, present_rect[3] = uy1 - uy0;
+        double t2 = now_s();
+        present();
+        if (splash) {  // frame pacing, logged once when the splash ends
+          spl_drew = 1;  // the pan waited for the refresh: no touch wait before the next frame
+          double n = now_s();
+          spl_r += t1 - t0, spl_b += t2 - t1, spl_p += n - t2;
+          if (spl_n++ && n - spl_last > spl_gap) spl_gap = n - spl_last;
+          if (spl_n == 1) spl_first = n;
+          spl_last = n;
+        }
+      }
       need = 0, wifi_was = 1;
       if (on_wifi) shown_gen = p->gen;
     } else if (p->rgb && (need || wifi_was || (p->gen != shown_gen && !moving) || bad != shown_bad || (on_radar && rad.gen != shown_rgen))) {
+      if (spl_n > 1) logf_("splash: %d frames, %.0f fps, longest gap %.0f ms; per frame: draw %.1f, copy %.1f, present %.1f ms", spl_n, (spl_n - 1) / (spl_last - spl_first), spl_gap * 1000, spl_r * 1000 / spl_n, spl_b * 1000 / spl_n, spl_p * 1000 / spl_n), spl_n = 0;
+      if (wifi_was) wifi_release();  // 5.8 MB back
       ever_shown = 1, wifi_was = 0;
       blit_rgb(p->rgb, p->w > LW ? LW : p->w, p->h > LH ? LH : p->h);
       if (on_radar && rad.n) {
@@ -1786,7 +2026,7 @@ int main(int argc, char **argv) {
     pthread_mutex_unlock(&mu);
 
     sd_check(sd);
-    int wait_ms = on_wifi || splash ? 80 : moving ? 16 : (on_music && lst.np_playing) || (on_launch && (lp.state || dg.armed)) ? 50 : 1000;
+    int wait_ms = splash ? (spl_drew ? 0 : 4) : on_wifi ? 80 : moving ? 16 : (on_music && lst.np_playing) || (on_launch && (lp.state || dg.armed)) ? 50 : 1000;
     if (on_radar && rad.n) {
       int r = (int)((rnext - now_s()) * 1000);
       wait_ms = r < 0 ? 0 : r < wait_ms ? r : wait_ms;
@@ -1939,6 +2179,9 @@ int main(int argc, char **argv) {
             pthread_cond_signal(&wake);
             pthread_mutex_unlock(&mu);
             ls.id[0] = 0, ls.touched = -1e9;  // start the other list at its playing row
+          } else if (!strncmp(pg, "game:", 5)) {
+            run_game(pg + 5);
+            need = 1;
           } else if (!strncmp(pg, "act:", 4)) {
             pthread_mutex_lock(&mu);
             if (strspn(pg + 4, "abcdefghijklmnopqrstuvwxyz") == strlen(pg + 4)) snprintf(pending_act, sizeof pending_act, "%s", pg + 4);
@@ -1949,7 +2192,7 @@ int main(int argc, char **argv) {
           } else if (!strcmp(pg, "logs") && !strcmp(page, "logs")) {  // the Logs tab again: back to the newest
             ls.pos = 0, ls.vel = 0, ls.dragging = 0;
           } else if (*pg && strcmp(pg, page)) {
-            if (strcmp(page, "settings") && strcmp(page, "logs") && strcmp(page, "wifi")) snprintf(back_page, sizeof back_page, "%s", page);
+            if (strcmp(page, "settings") && strcmp(page, "logs") && strcmp(page, "wifi") && strcmp(page, "games")) snprintf(back_page, sizeof back_page, "%s", page);
             if (!strcmp(page, "wifi")) wifi_closed();
             snprintf(page, sizeof page, "%s", pg);
             if (!strcmp(page, "wifi")) wifi_open(0, 0);
