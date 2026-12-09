@@ -363,6 +363,12 @@ function pageMusic(d) {
 }
 
 // ---- launch pad (buttons that run on a Mac; see launchpad/launchpad.py)
+// The Launch pad's title: the Elgato emblem (Simple Icons path, 24 x 24) turned from play into
+// next (a bar at the triangle's tip), with an "elgringo" wordmark.
+const ELGRINGO_EMBLEM = "m13.8818 8.3964.0261.0196 9.9494 5.7172c-.4884 2.729-1.9196 5.2223-4.0384 7.0253A11.9262 11.9262 0 0 1 12.097 24c-3.1925 0-6.1939-1.2477-8.4527-3.5144C1.3868 18.2188.1427 15.2044.1427 12c0-3.2042 1.244-6.2187 3.5015-8.4854C5.9019 1.248 8.9032 0 12.097 0c2.4394 0 4.7847.7333 6.783 2.1187 1.9526 1.354 3.4466 3.2357 4.3227 5.4422.1112.2829.2149.5736.3051.8657l-2.1255 1.2359a9.4924 9.4924 0 0 0-.2619-.8694c-1.354-3.8303-4.9813-6.4048-9.0237-6.4048C6.8171 2.3883 2.522 6.7005 2.522 12c0 5.2995 4.295 9.6115 9.5748 9.6115 2.052 0 4.0084-.6442 5.6596-1.8647 1.6172-1.1955 2.8036-2.8337 3.4309-4.7364l.0065-.0419L9.5906 8.3048v7.2256l4.0004-2.3138 2.06 1.1811-5.9962 3.4688-2.12-1.2126V7.1943l2.1174-1.2245 4.2309 2.4279-.0013-.0013";
+const elgringo = (x, C) =>
+  `<g transform="translate(${x} 30) scale(1.32)"><path d="${ELGRINGO_EMBLEM}" fill="${C.ink}"/><rect x="16.5" y="8" width="1.9" height="8" rx="0.3" fill="${C.ink}"/></g>` +
+  `<text x="${x + 42}" y="58" font-size="33" font-weight="700" fill="${C.ink}" letter-spacing="-0.6">elgringo</text>`;
 // The Mac's helper registers its buttons with the Worker; the device sends taps straight to it.
 // A home-screen grid: 10 across, 4 down; each cell is one tap target (an icon with its label below).
 export const LAUNCH = { x: RAIL_W + 44, y: 88, w: W - RAIL_W - 88, h: 476, cols: 10, rows: 4, icon: 74 };
@@ -638,7 +644,7 @@ export const PAGES = [
   { id: "hourly", label: "Hourly", nav: "hourly", render: pageHourly },
   { id: "radar", label: "Radar", nav: "radar", render: pageRadar, header: () => ({ left: "", right: "" }) },
   { id: "clock", label: "Clock", nav: "clock", render: pageClock },
-  { id: "launch", label: "Launch", nav: "launch", render: pageLaunch, header: (d) => ({ left: "LAUNCH PAD", right: !d.launch ? "" : d.launch.online ? `${d.launch.name} \u00b7 online` : `${d.np ? "" : `${d.launch.name} \u00b7 `}offline, seen ${ago(d.launch.age)}` }) },
+  { id: "launch", label: "Launch", nav: "launch", render: pageLaunch, header: (d) => ({ left: "", mark: "elgringo", right: !d.launch ? "" : d.launch.online ? `${d.launch.name} \u00b7 online` : `${d.np ? "" : `${d.launch.name} \u00b7 `}offline, seen ${ago(d.launch.age)}` }) },
   { id: "music", label: "Music", nav: "music", render: pageMusic, header: (d) => ({ left: "NOW PLAYING", right: d.music && d.music.device ? `on ${d.music.device}` : "" }) },
   { id: "claude", label: "Claude", nav: "claude", render: pageClaude, header: (d) => ({ left: "CLAUDE CODE USAGE", right: d.claude && !d.claude.sample ? `updated ${ago(d.claude.age)}` : "" }) },
 ];
@@ -773,7 +779,7 @@ export function renderSVG(d, opts = {}) {
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" font-family="${fontStack(opts.font)}">
   <defs><linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${C.bg1}"/><stop offset="1" stop-color="${C.bg0}"/></linearGradient></defs>
   <rect width="${W}" height="${H}" fill="url(#bg)"/>
-  ${sc(`<text x="${a.x + 44}" y="58" font-size="25" font-weight="700" fill="${C.sub}" letter-spacing="2">${esc(hdr.left)}</text>
+  ${sc(`${hdr.mark === "elgringo" ? elgringo(a.x + 44, C) : `<text x="${a.x + 44}" y="58" font-size="25" font-weight="700" fill="${C.sub}" letter-spacing="2">${esc(hdr.left)}</text>`}
   ${strip ? `<clipPath id="hdrR"><rect x="${STRIP.x + STRIP.w + 12}" y="0" width="${W - 84 - STRIP.x - STRIP.w - 12}" height="90"/></clipPath>` : ""}
   <text x="${W - 84}" y="58" text-anchor="end" font-size="21" fill="${C.faint}"${strip ? ' clip-path="url(#hdrR)"' : ""}>${esc(hdr.right)}</text>`)}
   ${strip ? sc(nowStrip(d.np)) : ""}
