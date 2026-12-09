@@ -58,13 +58,53 @@ const fetchRadarFrame = (t) => fetch(radarFrameUrl(RADAR_AREA, t), { cf: { cache
 
 async function renderPng(svg, fontIds = ["dejavu"]) {
   await ensureWasm();
-  return new Resvg(svg, { font: { fontBuffers: fontBufs(fontIds), defaultFontFamily: "DejaVu Sans", loadSystemFonts: false } }).render().asPng();
+  const img = new Resvg(svg, { font: { fontBuffers: fontBufs(fontIds), defaultFontFamily: "DejaVu Sans", loadSystemFonts: false } }).render();
+  return encodePng(img.width, img.height, img.pixels);
 }
 
-// Rendering is close to the free plan's CPU limit (error 1102 -> 503), so keep each
-// rendered page for a short while in the isolate; workers.dev has no Cache API.
+// resvg's own PNG encoder (in wasm) took about half of every render's CPU time. The pages
+// are opaque, so write 8-bit RGB, unfiltered, and let the runtime's native deflate do the rest.
+const CRC = new Int32Array(256).map((_, n) => {
+  let c = n;
+  for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+  return c;
+});
+function crc32(b, c = -1) {
+  for (let i = 0; i < b.length; i++) c = CRC[(c ^ b[i]) & 255] ^ (c >>> 8);
+  return c;
+}
+async function encodePng(w, h, rgba) {
+  const row = w * 3 + 1, raw = new Uint8Array(row * h);  // each row: filter 0, then RGB
+  for (let y = 0, s = 0; y < h; y++)
+    for (let x = 0, j = y * row + 1; x < w; x++, s += 4, j += 3) raw[j] = rgba[s], raw[j + 1] = rgba[s + 1], raw[j + 2] = rgba[s + 2];
+  const z = new Uint8Array(await new Response(new Blob([raw]).stream().pipeThrough(new CompressionStream("deflate"))).arrayBuffer());
+  const ihdr = new Uint8Array(13), dv = new DataView(ihdr.buffer);
+  dv.setUint32(0, w), dv.setUint32(4, h), ihdr.set([8, 2, 0, 0, 0], 8);
+  const chunks = [["IHDR", ihdr], ["IDAT", z], ["IEND", new Uint8Array(0)]];
+  const out = new Uint8Array(8 + chunks.reduce((n, [, d]) => n + 12 + d.length, 0));
+  out.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  let o = 8;
+  const odv = new DataView(out.buffer);
+  for (const [type, d] of chunks) {
+    odv.setUint32(o, d.length);
+    for (let i = 0; i < 4; i++) out[o + 4 + i] = type.charCodeAt(i);
+    out.set(d, o + 8);
+    odv.setUint32(o + 8 + d.length, ~crc32(out.subarray(o + 4, o + 8 + d.length)) >>> 0);
+    o += 12 + d.length;
+  }
+  return out;
+}
+
+async function contentTag(s) {
+  const h = new Uint8Array(await crypto.subtle.digest("SHA-1", new TextEncoder().encode(s)));
+  return [...h.subarray(0, 8)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+// Rendering is close to the free plan's CPU limit (error 1102 -> 503). Building a page's SVG
+// is cheap; rasterizing it isn't. So pages are keyed by their content: a page that looks the
+// same as one this isolate drew is served from memory, and a client that sends the page's
+// ETag back (If-None-Match) gets a 304 and no render at all. workers.dev has no Cache API.
 const RENDERED = new Map();
-const RENDER_TTL_MS = 20000;
 function ensureWasm() {
   if (!wasmReady) wasmReady = initWasm(resvgWasm);
   return wasmReady;
@@ -273,9 +313,6 @@ export default {
     if (!ALL_PAGES().some((p) => p.id === page)) page = ALL_PAGES()[0].id;
 
     const np = STRIP_PAGES.includes(page) && keyOk(url, env) ? await stripState(env) : null;
-    const cacheKey = `${url.search}|${keyOk(url, env)}|${np ? np.key : "-"}`;
-    const hit = page === "logs" ? null : RENDERED.get(cacheKey);  // the log changes with every POST
-    if (hit && Date.now() - hit.at < (page === "music" ? 3000 : RENDER_TTL_MS)) return pngResponse(hit.png);
 
     // The slow parts (weather, Claude usage, Spotify) run side by side.
     const authed = keyOk(url, env);
@@ -328,12 +365,22 @@ export default {
     }
 
     data.fontId = font;
-    const t1 = Date.now();
-    const png = await renderPng(renderSVG(data, { page, font }), page === "settings" ? FONTS.map((f) => f.id) : logs ? [font, "inter", "mono"] : [font]);
-    T.render = Date.now() - t1;
-    if (RENDERED.size > 50) RENDERED.clear();
-    if (!logs) RENDERED.set(cacheKey, { at: Date.now(), png });
+    const fonts = page === "settings" ? FONTS.map((f) => f.id) : logs ? [font, "inter", "mono"] : [font];
+    const svg = renderSVG(data, { page, font });
+    const etag = `"${await contentTag(fonts.join(",") + "|" + svg)}"`;
+    if (!logs && (request.headers.get("if-none-match") || "").split(/,\s*/).includes(etag))
+      return new Response(null, { status: 304, headers: { etag, "cache-control": "no-store" } });
+    const hit = logs ? null : RENDERED.get(etag);
+    let png = hit && hit.png;
+    if (!png) {
+      const t1 = Date.now();
+      png = await renderPng(svg, fonts);
+      T.render = Date.now() - t1;
+      if (RENDERED.size > 40) RENDERED.clear();
+      if (!logs) RENDERED.set(etag, { at: Date.now(), png });
+    }
     const res = pngResponse(png);
+    if (!logs) res.headers.set("etag", etag);
     res.headers.set("server-timing", Object.entries(T).map(([k, v]) => `${k};dur=${v}`).join(", "));
     return res;
   },

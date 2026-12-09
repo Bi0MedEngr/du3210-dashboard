@@ -111,7 +111,9 @@ export function buildData(now, wx, cfg) {
   }
 
   return {
-    place: cfg.place, updated: t.updated, time: t,
+    // Open-Meteo's own observation time (every 15 min), not now: the header then changes only
+    // when the weather does, so the Worker can skip re-rendering unchanged pages.
+    place: cfg.place, updated: c.time ? hm12(c.time) : t.updated, time: t,
     current: {
       temp: Math.round(c.temperature_2m), code: c.weather_code, night: nowNight,
       feels: Math.round(c.apparent_temperature), hum: Math.round(c.relative_humidity_2m),
