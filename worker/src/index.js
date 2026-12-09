@@ -193,10 +193,10 @@ function launchLayout(c) {
 
 // The now-playing strip's tap rows go last, and only when they all fit: the client keeps
 // at most CLIENT_MAX_TAPS rows (MAXT in client/dash.c) and drops the rest.
-const CLIENT_MAX_TAPS = 96;
-function stripLayout(body) {
+const clientMaxTaps = (v) => (v >= 8 ? 160 : 96);
+function stripLayout(body, v) {
   const used = body.split("\n").filter((l) => l && l[0] !== "!").length, rows = stripTargets();
-  return used + rows.length <= CLIENT_MAX_TAPS ? rows.map((r) => r.join(" ")).join("\n") + "\n" : "";
+  return used + rows.length <= clientMaxTaps(v) ? rows.map((r) => r.join(" ")).join("\n") + "\n" : "";
 }
 
 // The strip's player state: just what it draws, or null (nothing playing, no Spotify, or
@@ -257,7 +257,7 @@ export default {
       const v = Number(url.searchParams.get("v")) || 1;
       let body = tapTargets(v);
       if (v >= 5 && keyOk(url, env)) body += launchLayout(await launchConfig(env));
-      if (v >= 7 && keyOk(url, env)) body += stripLayout(body);
+      if (v >= 7 && keyOk(url, env)) body += stripLayout(body, v);
       return new Response(body, { headers: { "content-type": "text/plain", "cache-control": "no-store" } });
     }
     if (url.pathname === "/launch/register") return launchRegister(request, url, env);
@@ -359,6 +359,7 @@ export default {
     if (logs) data.logs.clientDraws = url.searchParams.get("lines") === "1";
     data.bright = url.searchParams.get("bright");
     data.wifiTab = url.searchParams.get("wifi") === "1";
+    data.gamesTab = url.searchParams.get("games") === "1";
     if (page === "music") {
       data.listMode = listMode, data.playlistsOk = playlistsOk, data.clientProgress = url.searchParams.get("np") === "1";
       data.music = music;

@@ -491,12 +491,12 @@ function brightnessRow(cur) {
 }
 // Settings tabs, drawn in the header row: Display (fonts, screen), Logs, and Wi-Fi (drawn by
 // the device itself; only clients that send wifi=1 have it).
-const TABS = [{ id: "settings", label: "Display" }, { id: "logs", label: "Logs" }, { id: "wifi", label: "Wi-Fi" }];
+const TABS = [{ id: "settings", label: "Display" }, { id: "logs", label: "Logs" }, { id: "wifi", label: "Wi-Fi" }, { id: "games", label: "Games" }];
 export function settingsTabs() {
   return TABS.map((t, i) => ({ ...t, x: RAIL_W + 44 + i * 146, y: 22, w: 134, h: 46 }));
 }
 function tabsSVG(active, d) {
-  const tabs = settingsTabs().filter((t) => t.id !== "wifi" || d.wifiTab || active === "wifi");
+  const tabs = settingsTabs().filter((t) => (t.id !== "wifi" || d.wifiTab || active === "wifi") && (t.id !== "games" || d.gamesTab || active === "games"));
   return `<g font-family="${fontStack("inter")}">${tabs.map((t) => {
     const on = t.id === active;
     return `${rrect(t.x, t.y, t.w, t.h, 23, `fill="${on ? C.accentDim : "none"}" stroke="${on ? C.accent : C.cardEdge}" stroke-width="${on ? 2.5 : 1.5}"`)}
@@ -557,7 +557,28 @@ export const LOGS = { id: "logs", label: "Logs", render: (d) => tabsSVG("logs", 
 // Wi-Fi: only the rail and tabs; the device draws the networks and keyboard over it.
 const pageWifi = (d) => (d.wifiTab ? "" : `<text x="${RAIL_W + 44}" y="140" font-family="${fontStack("inter")}" font-size="22" fill="${C.sub}">Wi-Fi setup needs newer mirror firmware.</text>`);
 export const WIFI = { id: "wifi", label: "Wi-Fi", render: (d) => tabsSVG("wifi", d) + pageWifi(d), noScale: true, header: () => ({ left: "", right: "" }) };
-export const ALL_PAGES = () => [...PAGES, SETTINGS, LOGS, WIFI];
+// Games: each card starts SD dash/games/ID.sh on the mirror (client run_game, v8 layout).
+export const GAMES = [
+  { id: "doom", title: "DOOM", sub: "Knee-Deep in the Dead", note: "Shareware episode 1, 9 levels", color: "#e2452c" },
+];
+export function gameCards() {
+  return GAMES.map((g, i) => ({ ...g, x: RAIL_W + 44 + i * 444, y: 100, w: 420, h: 330 }));
+}
+function pageGames(d) {
+  if (!d.gamesTab) return `<text x="${RAIL_W + 44}" y="140" font-family="${fontStack("inter")}" font-size="22" fill="${C.sub}">Games need newer mirror firmware.</text>`;
+  const cards = gameCards().map((g) => `${rrect(g.x, g.y, g.w, g.h, 22, `fill="${C.card}" stroke="${C.cardEdge}" stroke-width="2"`)}
+    <text x="${g.x + 34}" y="${g.y + 110}" font-size="76" font-weight="800" fill="${g.color}" letter-spacing="2">${esc(g.title)}</text>
+    <text x="${g.x + 36}" y="${g.y + 160}" font-size="26" font-weight="700" fill="${C.ink}">${esc(g.sub)}</text>
+    <text x="${g.x + 36}" y="${g.y + 196}" font-size="21" fill="${C.sub}">${esc(g.note)}</text>
+    ${rrect(g.x + 34, g.y + g.h - 92, g.w - 68, 58, 29, `fill="${C.accentDim}" stroke="${C.accent}" stroke-width="2"`)}
+    <path d="M${g.x + g.w / 2 - 52} ${g.y + g.h - 77} l22 13 l-22 13 z" fill="${C.accent}"/>
+    <text x="${g.x + g.w / 2 + 12}" y="${g.y + g.h - 54}" text-anchor="middle" font-size="24" font-weight="700" fill="${C.accent}">Play</text>`).join("");
+  return `<g font-family="${fontStack("inter")}">${cards}
+    <text x="${RAIL_W + 44}" y="${H - 60}" font-size="21" fill="${C.sub}">Left side: move and turn (push far to run). Right side: fire, use, weapon, map. EXIT returns here. No sound.</text>
+    <text x="${RAIL_W + 44}" y="${H - 30}" font-size="18" fill="${C.faint}">Game files live on the SD card in dash/games.</text></g>`;
+}
+export const GAMES_PAGE = { id: "games", label: "Games", render: (d) => tabsSVG("games", d) + pageGames(d), noScale: true, header: () => ({ left: "", right: "" }) };
+export const ALL_PAGES = () => [...PAGES, SETTINGS, LOGS, WIFI, GAMES_PAGE];
 
 // Top-right cog that opens Settings (tap target in tapTargets).
 const COG = { cx: W - 40, cy: 42, r: 17 };
@@ -692,11 +713,13 @@ export function tapTargets(v = 1) {
   if (v >= 2) {
     // v6: on Settings and Logs the cog closes them ("back": the page Settings was opened from).
     // v7: the Wi-Fi tab (the device draws that page).
-    const sp = v >= 7 ? ["settings", "logs", "wifi"] : ["settings", "logs"];
+    // v8: the Games tab and its cards ("game:ID", the device runs the game).
+    const sp = v >= 8 ? ["settings", "logs", "wifi", "games"] : v >= 7 ? ["settings", "logs", "wifi"] : ["settings", "logs"];
     if (v >= 6) sp.forEach((on) => rows.push([W - 100, 0, 100, 100, "back", on]));
     rows.push([W - 100, 0, 100, 100, "settings"]);
     settingsTabs().filter((t) => sp.includes(t.id)).forEach((t) => sp.forEach((on) => rows.push([t.x, t.y, t.w, t.h, t.id, on])));
     if (v >= 3) rows.push(["!", "refresh", "logs", 10]);
+    if (v >= 8) gameCards().forEach((g) => rows.push([g.x, g.y, g.w, g.h, `game:${g.id}`, "games"]));
     settingsCards().forEach((c) => rows.push([c.x, c.y, c.w, c.h, `set:font=${c.font.id}`, "settings"]));
     if (v >= 4) {  // v4: brightness and the list header (older clients would take them for pages)
       brightButtons().forEach((b) => rows.push([b.x, b.y, b.w, b.h, `set:bright=${b.pct}`, "settings"]));
