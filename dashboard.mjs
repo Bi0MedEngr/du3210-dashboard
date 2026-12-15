@@ -571,25 +571,26 @@ export const GAMES = [
   { id: "quake2", title: "QUAKE II", sub: "Unit 1: Outer Base", note: "Demo, 3 levels, software renderer", color: "#9fbf3b" },
   { id: "solitaire", title: "SOLITAIRE", sub: "Klondike", note: "Draw 1 or 3, drag or tap", color: "#35c28b" },
   { id: "skifree", title: "SKIFREE", sub: "Chris Pirih, 1991", note: "Stick steers, up brakes. Mind the yeti", color: "#e9eef7" },
+  { id: "ti84", title: "TI-84 PLUS", sub: "Graphing calculator", note: "Turn the mirror clockwise, cable down", color: "#70bef5" },
 ];
 export function gameCards() {
-  const w = Math.floor((W - RAIL_W - 88 - 48) / 3);  // three columns, two rows; whole pixels, the client reads %d
-  return GAMES.map((g, i) => ({ ...g, x: RAIL_W + 44 + (i % 3) * (w + 24), y: 96 + Math.floor(i / 3) * 214, w, h: 196 }));
+  const w = Math.floor((W - RAIL_W - 88 - 48) / 3);  // three columns, three rows; whole pixels, the client reads %d
+  return GAMES.map((g, i) => ({ ...g, x: RAIL_W + 44 + (i % 3) * (w + 24), y: 92 + Math.floor(i / 3) * 146, w, h: 134 }));
 }
 function pageGames(d) {
   if (!d.gamesTab) return `<text x="${RAIL_W + 44}" y="140" font-family="${fontStack("inter")}" font-size="22" fill="${C.sub}">Games need newer mirror firmware.</text>`;
   const cards = gameCards().map((g) => {
-    const px = g.x + g.w - 52, py = g.y + 54;  // the play button, top right
+    const px = g.x + g.w - 52, py = g.y + 50;  // the play button, top right
     return `${rrect(g.x, g.y, g.w, g.h, 22, `fill="${C.card}" stroke="${C.cardEdge}" stroke-width="2"`)}
-    <text x="${g.x + 26}" y="${g.y + 70}" font-size="46" font-weight="800" fill="${g.color}" letter-spacing="1">${esc(g.title)}</text>
-    <text x="${g.x + 28}" y="${g.y + 122}" font-size="23" font-weight="700" fill="${C.ink}">${esc(g.sub)}</text>
-    <text x="${g.x + 28}" y="${g.y + 158}" font-size="19" fill="${C.sub}">${esc(g.note)}</text>
+    <text x="${g.x + 26}" y="${g.y + 54}" font-size="40" font-weight="800" fill="${g.color}" letter-spacing="1">${esc(g.title)}</text>
+    <text x="${g.x + 28}" y="${g.y + 88}" font-size="21" font-weight="700" fill="${C.ink}">${esc(g.sub)}</text>
+    <text x="${g.x + 28}" y="${g.y + 115}" font-size="17" fill="${C.sub}">${esc(g.note)}</text>
     <circle cx="${px}" cy="${py}" r="28" fill="${C.accentDim}" stroke="${C.accent}" stroke-width="2"/>
     <path d="M${px - 8} ${py - 13} l22 13 l-22 13 z" fill="${C.accent}"/>`;
   }).join("");
   return `<g font-family="${fontStack("inter")}">${cards}
-    <text x="${RAIL_W + 44}" y="${H - 60}" font-size="21" fill="${C.sub}">Action games: left side moves and turns (TURN \u2212 / + sets the speed), right side fires, uses, jumps. EXIT returns here. No sound.</text>
-    <text x="${RAIL_W + 44}" y="${H - 30}" font-size="18" fill="${C.faint}">Game files live on the SD card in dash/games.</text></g>`;
+    <text x="${RAIL_W + 44}" y="${H - 46}" font-size="19" fill="${C.sub}">Action games: left side moves and turns (TURN \u2212 / + sets the speed), right side fires, uses, jumps. EXIT returns here. No sound.</text>
+    <text x="${RAIL_W + 44}" y="${H - 20}" font-size="16" fill="${C.faint}">Game files live on the SD card in dash/games.</text></g>`;
 }
 export const GAMES_PAGE = { id: "games", label: "Games", render: (d) => tabsSVG("games", d) + pageGames(d), noScale: true, header: () => ({ left: "", right: "" }) };
 
