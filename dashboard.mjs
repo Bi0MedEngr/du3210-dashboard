@@ -570,6 +570,7 @@ export const GAMES = [
   { id: "duke", title: "DUKE", sub: "Duke Nukem: Shrapnel City", note: "1991 shareware episode, in DOSBox", color: "#3fb6e8" },
   { id: "quake2", title: "QUAKE II", sub: "Unit 1: Outer Base", note: "Demo, 3 levels, software renderer", color: "#9fbf3b" },
   { id: "solitaire", title: "SOLITAIRE", sub: "Klondike", note: "Draw 1 or 3, drag or tap", color: "#35c28b" },
+  { id: "skifree", title: "SKIFREE", sub: "Chris Pirih, 1991", note: "Stick steers, up brakes. Mind the yeti", color: "#e9eef7" },
 ];
 export function gameCards() {
   const w = Math.floor((W - RAIL_W - 88 - 48) / 3);  // three columns, two rows; whole pixels, the client reads %d
