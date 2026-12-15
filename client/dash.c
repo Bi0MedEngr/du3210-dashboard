@@ -42,6 +42,10 @@
 #include <unistd.h>
 
 #define STBI_ONLY_PNG
+#define STBI_ONLY_JPEG  // the screensaver's photos (saver.c)
+#if defined(__ARM_NEON) && !defined(STBI_NEON)
+#define STBI_NEON
+#endif
 #define STBI_NO_STDIO
 #define STB_IMAGE_IMPLEMENTATION
 #include "vendor/stb_image.h"
@@ -295,6 +299,31 @@ static int parse_url(const char *u) {
   return 0;
 }
 
+// The time of day: the mirror's own clock is never set, so it comes from the Worker's Date
+// header plus the layout's "! tz MINUTES". Guarded by mu.
+#define CLK_NO_TZ 9999
+static pthread_mutex_t mu;  // defined below
+static long long clk_utc;   // unix time at monotonic clk_at; 0 = not known yet
+static double clk_at;
+static int clk_tz = CLK_NO_TZ;
+static void clk_header(const uint8_t *buf, const uint8_t *end) {  // "Date: Tue, 15 Dec 2026 17:03:09 GMT"
+  for (const char *q = (const char *)buf; q && q < (const char *)end; q = memchr(q, '\n', (const char *)end - q)) {
+    while (q < (const char *)end && (*q == '\n' || *q == '\r')) q++;
+    if ((const char *)end - q < 35 || strncasecmp(q, "Date:", 5)) continue;
+    char line[48] = "", mon[4];
+    memcpy(line, q + 5, 30);
+    struct tm tm = {0};
+    if (sscanf(line, " %*3s, %d %3s %d %d:%d:%d", &tm.tm_mday, mon, &tm.tm_year, &tm.tm_hour, &tm.tm_min, &tm.tm_sec) != 6) return;
+    const char *names = "JanFebMarAprMayJunJulAugSepOctNovDec", *m = strstr(names, mon);
+    if (!m) return;
+    tm.tm_mon = (int)(m - names) / 3, tm.tm_year -= 1900;
+    pthread_mutex_lock(&mu);
+    clk_utc = timegm(&tm), clk_at = now_s();
+    pthread_mutex_unlock(&mu);
+    return;
+  }
+}
+
 static char key_q[80];  // "&key=..." from DASH_KEY, or empty
 
 // Conditional page fetches (this thread only): send req_inm as If-None-Match; a 304 answer
@@ -302,11 +331,17 @@ static char key_q[80];  // "&key=..." from DASH_KEY, or empty
 static __thread const char *req_inm;
 static __thread char resp_etag[24];
 static __thread int resp_304;
+static __thread int resp_stalled;  // the connection went quiet before the answer was whole
+
+// On some networks a connection freezes mid-download and never recovers (measured 12-15: 1 in 8,
+// from the Mac too), while a healthy one never pauses more than ~0.3 s. Give up after STALL_S of
+// silence; http_get then asks again at once.
+#define STALL_S 2
 
 // GET path from h:pt (timeout in s); returns body (malloc'd) and its length, or NULL.
 // GET, or POST when body is given (text/plain).
 static uint8_t *http_req(const char *h, const char *pt, const char *path, const char *body, size_t bodylen, size_t *outlen, int timeout) {
-  resp_304 = 0, resp_etag[0] = 0;
+  resp_304 = 0, resp_etag[0] = 0, resp_stalled = 0;
   struct addrinfo hints = {.ai_family = AF_INET, .ai_socktype = SOCK_STREAM}, *ai = NULL;
   int e = getaddrinfo(h, pt, &hints, &ai);
   if (e) return logf_("dns %s: %s", h, gai_strerror(e)), NULL;
@@ -343,11 +378,17 @@ static uint8_t *http_req(const char *h, const char *pt, const char *path, const 
     }
     ssize_t r = read(s, buf + len, cap - len);
     if (r == 0) eof = 1;
+    if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) resp_stalled = 1;
+    if (r > 0 && !len && timeout > STALL_S) {  // answering: from here a long silence means a dead connection
+      struct timeval st = {STALL_S, 0};
+      setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &st, sizeof st);
+    }
     if (r <= 0) break;
     len += r;
   }
   close(s);
   uint8_t *hdr_end = memmem(buf, len, "\r\n\r\n", 4);
+  if (hdr_end && h == host) clk_header(buf, hdr_end);
   if (hdr_end && len >= 12 && !memcmp(buf + 9, "304", 3)) {  // unchanged since req_inm
     resp_304 = 1;
     free(buf);
@@ -403,7 +444,12 @@ static uint8_t *http_req(const char *h, const char *pt, const char *path, const 
 static uint8_t *http_get_at(const char *h, const char *pt, const char *path, size_t *outlen, int timeout) {
   return http_req(h, pt, path, NULL, 0, outlen, timeout);
 }
-static uint8_t *http_get(const char *path, size_t *outlen) { return http_get_at(host, port, path, outlen, 15); }
+static uint8_t *http_get(const char *path, size_t *outlen) {
+  uint8_t *b = http_get_at(host, port, path, outlen, strstr(path, "/act?") ? 15 : 8);
+  for (int i = 0; i < 3 && !b && resp_stalled && !strstr(path, "/act?"); i++)  // never repeat an action (next track...)
+    b = http_get_at(host, port, path, outlen, 8);
+  return b;
+}
 
 // ---------------------------------------------------------------- logs page
 // The Logs page (Settings > Logs) is drawn by the Worker from what the device POSTs:
@@ -494,7 +540,7 @@ static int launch_icon = 0, launch_icon_top = 0;  // icon box in a launch cell (
 
 static void load_layout(void) {
   size_t n;
-  char *b = (char *)http_get("/layout.txt?v=8", &n);
+  char *b = (char *)http_get("/layout.txt?v=9", &n);
   if (!b) return;
   b = realloc(b, n + 1);
   b[n] = 0;
@@ -507,7 +553,11 @@ static void load_layout(void) {
       char lh[48], lp[8];
       int pf;
       if (nh < 8 && sscanf(line, "! refresh %23s %d", hint[nh].page, &hint[nh].s) == 2 && hint[nh].s >= 2) nh++;
-      else if (sscanf(line, "! prefetch %d", &pf) == 1 && pf >= 30) prefetch_s = pf;
+      else if (sscanf(line, "! tz %d", &pf) == 1 && abs(pf) <= 14 * 60) {  // local time, minutes from UTC
+        pthread_mutex_lock(&mu);
+        clk_tz = pf;
+        pthread_mutex_unlock(&mu);
+      } else if (sscanf(line, "! prefetch %d", &pf) == 1 && pf >= 30) prefetch_s = pf;
       else if (sscanf(line, "! launchicon %d %d", &launch_icon, &launch_icon_top) == 2) continue;
       else if (sscanf(line, "! launch %47s %7s", lh, lp) == 2 && strspn(lh, "0123456789.") == strlen(lh) && strspn(lp, "0123456789") == strlen(lp)) {
         pthread_mutex_lock(&mu);
@@ -751,7 +801,8 @@ static void settings_load(void) {
 }
 
 // Replace or add key=value; returns 1 if anything changed. Call with mu held.
-static int settings_set(const char *kv) {
+static void settings_save(void);
+static int settings_put(const char *kv) {  // in memory only; settings_save() writes it
   if (!setting_ok(kv)) return 0;
   size_t kl = strchr(kv, '=') - kv + 1;
   char out[sizeof settings_q] = "";
@@ -770,6 +821,10 @@ static int settings_set(const char *kv) {
   if (strlen(out) + strlen(kv) + 2 >= sizeof out) return 0;
   strcat(out, "&"), strcat(out, kv);
   strcpy(settings_q, out);
+  logf_("setting %s", kv);
+  return 1;
+}
+static void settings_save(void) {
   FILE *f = fopen(SETTINGS_FILE ".tmp", "w");
   if (f) {
     for (char *p = settings_q; *p == '&';) {
@@ -795,9 +850,8 @@ static int settings_set(const char *kv) {
     }
     sync();
   }
-  logf_("setting %s", kv);
-  return 1;
 }
+static int settings_set(const char *kv) { return settings_put(kv) ? settings_save(), 1 : 0; }
 
 #include "wifi.c"
 
@@ -840,13 +894,68 @@ static page_t *page_slot(const char *name) {  // call with mu held
   return p;
 }
 
+// The choice rows on the Settings pages (brightness, screensaver): the Worker draws them, but the
+// highlight follows settings_q here, so a tap shows at once and a page fetched before the tap
+// can't move it back. A button's fill tells whether the picture has it highlighted; if that's
+// wrong it is recolored in place. Colors as in dashboard.mjs. Call with mu held.
+static const struct { const char *key, *dflt; uint8_t text[3]; double r; } CHOICE[] = {
+  {"set:bright=", "", {138, 160, 198}, 16}, {"set:saver=", "5", {242, 246, 255}, 20}, {"set:slide=", "15", {242, 246, 255}, 20}};
+static int settings_sync(page_t *p) {  // returns how many buttons changed
+  static const uint8_t card[3] = {22, 35, 63}, edge[3] = {34, 49, 80}, dim[3] = {29, 58, 99}, acc[3] = {74, 168, 255};
+  int changed = 0;
+  for (int i = 0; p->rgb && i < ntaps; i++) {
+    const tap_t *b = &taps[i];
+    if (strcmp(b->only, p->name) || b->x < 4 || b->y < 4 || b->w < 40 || b->h < 40 || b->x + b->w + 4 > p->w || b->y + b->h + 4 > p->h) continue;
+    for (int k = 0; k < (int)(sizeof CHOICE / sizeof *CHOICE); k++) {
+      size_t kl = strlen(CHOICE[k].key);
+      if (strncmp(b->page, CHOICE[k].key, kl)) continue;
+      char want_v[12], key[20];
+      snprintf(want_v, sizeof want_v, "%s", CHOICE[k].dflt);
+      snprintf(key, sizeof key, "&%s", CHOICE[k].key + 4);
+      const char *q = strstr(settings_q, key);
+      if (q) snprintf(want_v, sizeof want_v, "%.*s", (int)strcspn(q + strlen(key), "&"), q + strlen(key));
+      int on = !strcmp(b->page + kl, want_v);
+      const uint8_t *fs = p->rgb + ((size_t)(b->y + 8) * p->w + b->x + b->w / 2) * 3;
+      int dc = 0, dd = 0;
+      for (int c = 0; c < 3; c++) dc += abs(fs[c] - card[c]), dd += abs(fs[c] - dim[c]);
+      if ((dc > 12 && dd > 12) || (dd < dc) == on) continue;  // not a button as we know it, or already right
+      const uint8_t *f0 = on ? card : dim, *f1 = on ? dim : card, *t0 = on ? CHOICE[k].text : acc, *t1 = on ? acc : CHOICE[k].text, *e1 = on ? acc : edge;
+      double half = on ? 1.5 : 0.75, r = CHOICE[k].r;
+      int den = 0;
+      for (int c = 0; c < 3; c++) den += (t0[c] - f0[c]) * (t0[c] - f0[c]);
+      for (int y = b->y - 3; y < b->y + b->h + 3; y++)
+        for (int x = b->x - 3; x < b->x + b->w + 3; x++) {
+          uint8_t *d = p->rgb + ((size_t)y * p->w + x) * 3, o[3];
+          double s = sd_rrect(x + 0.5f, y + 0.5f, b->x, b->y, b->w, b->h, r);  // < 0 inside
+          if (s > 2.5) continue;
+          if (s < -2.5) {  // how far from fill to text this pixel is, between the new pair
+            int num = 0;
+            for (int c = 0; c < 3; c++) num += (d[c] - f0[c]) * (t0[c] - f0[c]);
+            double a = num <= 0 ? 0 : num >= den ? 1 : (double)num / den;
+            for (int c = 0; c < 3; c++) d[c] = (uint8_t)(f1[c] + (t1[c] - f1[c]) * a + 0.5);
+            continue;
+          }
+          const uint8_t *bg = p->rgb + ((size_t)y * p->w + b->x - 4) * 3;  // the page behind, beside the button
+          double in = clampd(0.5 - s, 0, 1), ring = clampd(half + 0.5 - fabs(s), 0, 1);
+          for (int c = 0; c < 3; c++) {
+            double v = bg[c] + (f1[c] - bg[c]) * in;
+            o[c] = (uint8_t)(v + (e1[c] - v) * ring + 0.5);
+          }
+          memcpy(d, o, 3);
+        }
+      changed++;
+    }
+  }
+  return changed;
+}
+
 // The page on screen must be decoded; past KEEP_RGB decoded pages, drop the least recently
 // shown (its PNG stays). Call with mu held.
 static void page_hot(page_t *p, double t) {
   if (!p->rgb && p->png) {
     int w, h, c;
     p->rgb = stbi_load_from_memory(p->png, (int)p->pnglen, &w, &h, &c, 3);
-    if (p->rgb) p->w = w, p->h = h, p->gen++;
+    if (p->rgb) p->w = w, p->h = h, p->gen++, settings_sync(p);
   }
   p->used = t;
   for (;;) {
@@ -871,8 +980,8 @@ static int fetch_page(const char *name) {
   int pls = list_mode;
   pthread_mutex_unlock(&mu);
   // radar=0: the client draws the radar map and frames itself (see radar_fetch).
-  // wifi=1: this client has the Wi-Fi screen (Settings shows its tab).
-  snprintf(path, sizeof path, "/?page=%s%s%s&wifi=1&games=1%s", name, strcmp(name, "radar") ? "" : "&radar=0",
+  // wifi=1: this client has the Wi-Fi screen (Settings shows its tab); photos=1: the screensaver.
+  snprintf(path, sizeof path, "/?page=%s%s%s&wifi=1&games=1&photos=1%s", name, strcmp(name, "radar") ? "" : "&radar=0",
            strcmp(name, "music") ? (strcmp(name, "logs") ? "" : "&lines=1") : pls ? "&np=1&list=playlists" : "&np=1", q);
   size_t n;
   uint8_t *png;
@@ -884,7 +993,8 @@ static int fetch_page(const char *name) {
   if (!strcmp(name, "logs")) {
     size_t bl;
     char *body = logs_body(&bl);
-    png = http_req(host, port, path, body, bl, &n, 15);
+    png = http_req(host, port, path, body, bl, &n, 8);
+    for (int i = 0; i < 3 && !png && resp_stalled; i++) png = http_req(host, port, path, body, bl, &n, 8);
     if (png) logs_lines_fetch(body, bl);
     free(body);
   } else {
@@ -912,6 +1022,7 @@ static int fetch_page(const char *name) {
   if (!hot) free(rgb), rgb = NULL;
   p->png = png, p->pnglen = n;
   p->rgb = rgb, p->w = w, p->h = h, p->at = now_s(), p->retry = 0, p->gen++;
+  settings_sync(p);
   snprintf(p->etag, sizeof p->etag, "%s", tag);
   pthread_mutex_unlock(&mu);
   return 0;
@@ -1600,6 +1711,9 @@ static void radar_paint(int i) {
 static pthread_cond_t wake = PTHREAD_COND_INITIALIZER;
 static int bad;  // the page on screen could not be fetched
 
+static int saver_on;  // the screensaver is up (guarded by mu)
+#include "saver.c"
+
 // Games (Settings > Games): SD dash/games/NAME.sh starts a game that takes over the screen
 // and grabs the touch panel (games/common/pad.c); the dashboard waits, then redraws.
 #define GAMES_DIR "/mnt/extsd/dash/games"
@@ -1641,7 +1755,7 @@ static void run_game(const char *name) {
 static void *fetcher(void *arg) {
   (void)arg;
   setpriority(PRIO_PROCESS, 0, 5);  // per-thread on Linux: drawing and taps come first
-  double layout_at = now_s() + 600, prefetch_at = 0;
+  double layout_at = now_s() + (ntaps ? 600 : 2), prefetch_at = 0;  // no layout = no taps work: try again at once
   for (;;) {
     char cur[24], other[24] = "";
     int job = 0, tile = -1;  // 1 page on screen, 2 radar, 3 prefetch another page, 4 layout, 5 act, 6 list tile
@@ -1651,7 +1765,9 @@ static void *fetcher(void *arg) {
       snprintf(cur, sizeof cur, "%s", want);
       page_t *p = page_slot(cur);
       int on_radar = !strcmp(cur, "radar");
-      if (*pending_act) job = 5;
+      if (!ntaps && t >= layout_at) job = 4;
+      else if (saver_on) job = t >= layout_at ? 4 : 0;  // just the layout, for the saver's clock
+      else if (*pending_act) job = 5;
       else if (*pending_launch) job = 9;
       else if (*pending_move) job = 10;
       else if (kick || (t >= p->retry && (!p->png || t - p->at >= page_refresh(cur)))) job = 1;
@@ -1750,12 +1866,12 @@ static void *fetcher(void *arg) {
       pthread_mutex_unlock(&mu);
       list_fetch(0);
     } else {
-      layout_at = now_s() + (ntaps ? 600 : 30);
       pthread_mutex_lock(&mu);
       if (layout_due) page_slot("launch")->at = 0;  // after a move: the page in the saved order, too
       layout_due = 0;
       pthread_mutex_unlock(&mu);
       load_layout();
+      layout_at = now_s() + (ntaps ? 600 : 4);
     }
   }
   return NULL;
@@ -1829,7 +1945,8 @@ int main(int argc, char **argv) {
   // screen opens by itself.
   int ever_shown = 0, has_ip = 0, wifi_was = 0;
   double ip_check = 0, ip_seen = now_s();
-  double rnext = 0;
+  double rnext = 0, last_touch = now_s();
+  int saver_now = 0;  // "Start now" was tapped
   // Playlist scrolling (main thread): position, fling speed, finger state.
   struct {
     double pos, vel, target, vy, lastt, frame_t, touched;
@@ -1850,7 +1967,7 @@ int main(int argc, char **argv) {
       if (has_ip) ip_seen = t;
     }
     if (!on_wifi && t - ip_seen >= (ever_shown ? 60 : 45)) {  // no Wi-Fi: open the setup screen
-      if (strcmp(page, "settings") && strcmp(page, "logs") && strcmp(page, "games")) snprintf(back_page, sizeof back_page, "%s", page);
+      if (strcmp(page, "settings") && strcmp(page, "logs") && strcmp(page, "games") && strcmp(page, "photos")) snprintf(back_page, sizeof back_page, "%s", page);
       snprintf(page, sizeof page, "wifi"), snprintf(want, sizeof want, "wifi");
       kick = 1, bad = 0, need = 1, ip_seen = t;
       pthread_cond_signal(&wake);
@@ -1864,6 +1981,14 @@ int main(int argc, char **argv) {
       kick = 1, bad = 0, need = 1, shown_rgen = 0;
       pthread_cond_signal(&wake);
       pthread_mutex_unlock(&mu);
+      continue;
+    }
+    int idle_min = saver_min();
+    if (saver_now || (idle_min && ever_shown && !on_wifi && !splash && !ts.down && t - last_touch >= idle_min * 60)) {
+      pthread_mutex_unlock(&mu);
+      if (!saver_run(sd) && saver_now) logf_("photos: nothing in %s", photos_dir());
+      saver_now = 0, need = 1, shown_rgen = 0, last_touch = ip_seen = now_s();
+      ls.touched = -1e9, ls.vel = 0, ls.anim = 0;
       continue;
     }
     int lmax = lst.n * lst.rowh - lst.h;
@@ -2035,6 +2160,7 @@ int main(int argc, char **argv) {
     if (ts.fd >= 0 && poll(&pf, 1, wait_ms) > 0) {
       int x = 0, y = 0, ev = touch_events(&x, &y);
       double tn = now_s();
+      last_touch = tn;
       if (ev && (on_wifi || splash)) {
         int r = wifi_touch(ev, x, y, wifi_bg, splash);
         if (r == 2) {  // "Choose a network" on the splash
@@ -2151,8 +2277,16 @@ int main(int argc, char **argv) {
                 if (cp->rgb && !strcmp(taps[i].page, pg) && x >= taps[i].x && x < taps[i].x + taps[i].w && y >= taps[i].y && y < taps[i].y + taps[i].h)
                   tint(cp, taps[i].x, taps[i].y, taps[i].w, taps[i].h, 18, blue, 110), present();
             }
-            if (!strncmp(pg + 4, "bright=", 7)) {  // brightness: now, and redraw what's on screen
-              if (settings_set(pg + 4)) backlight(), kick = 1, need = 1, pthread_cond_signal(&wake);
+            int bright = !strncmp(pg + 4, "bright=", 7);
+            if (bright || !strncmp(pg + 4, "saver=", 6) || !strncmp(pg + 4, "slide=", 6)) {  // shown at once, saved after
+              if (settings_put(pg + 4)) {
+                page_t *cp = page_slot(page);
+                if (bright) backlight();
+                settings_sync(cp);
+                if (cp->rgb) blit_rgb(cp->rgb, cp->w > LW ? LW : cp->w, cp->h > LH ? LH : cp->h), status_dot(bad), present();
+                logf_("shown in %.0f ms", (now_s() - tn) * 1000);
+                settings_save();
+              }
             } else if (settings_set(pg + 4)) {  // every stored page and the radar labels are now stale
               for (int i = 0; i < npages; i++) pages[i].at = 0, pages[i].retry = 0;
               rad.at = 0, rad.retry = 0;
@@ -2181,7 +2315,9 @@ int main(int argc, char **argv) {
             ls.id[0] = 0, ls.touched = -1e9;  // start the other list at its playing row
           } else if (!strncmp(pg, "game:", 5)) {
             run_game(pg + 5);
-            need = 1;
+            need = 1, last_touch = now_s();
+          } else if (!strcmp(pg, "saver:start")) {
+            saver_now = 1;
           } else if (!strncmp(pg, "act:", 4)) {
             pthread_mutex_lock(&mu);
             if (strspn(pg + 4, "abcdefghijklmnopqrstuvwxyz") == strlen(pg + 4)) snprintf(pending_act, sizeof pending_act, "%s", pg + 4);
@@ -2192,7 +2328,7 @@ int main(int argc, char **argv) {
           } else if (!strcmp(pg, "logs") && !strcmp(page, "logs")) {  // the Logs tab again: back to the newest
             ls.pos = 0, ls.vel = 0, ls.dragging = 0;
           } else if (*pg && strcmp(pg, page)) {
-            if (strcmp(page, "settings") && strcmp(page, "logs") && strcmp(page, "wifi") && strcmp(page, "games")) snprintf(back_page, sizeof back_page, "%s", page);
+            if (strcmp(page, "settings") && strcmp(page, "logs") && strcmp(page, "wifi") && strcmp(page, "games") && strcmp(page, "photos")) snprintf(back_page, sizeof back_page, "%s", page);
             if (!strcmp(page, "wifi")) wifi_closed();
             snprintf(page, sizeof page, "%s", pg);
             if (!strcmp(page, "wifi")) wifi_open(0, 0);

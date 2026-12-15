@@ -497,12 +497,12 @@ function brightnessRow(cur) {
 }
 // Settings tabs, drawn in the header row: Display (fonts, screen), Logs, and Wi-Fi (drawn by
 // the device itself; only clients that send wifi=1 have it).
-const TABS = [{ id: "settings", label: "Display" }, { id: "logs", label: "Logs" }, { id: "wifi", label: "Wi-Fi" }, { id: "games", label: "Games" }];
+const TABS = [{ id: "settings", label: "Display" }, { id: "logs", label: "Logs" }, { id: "wifi", label: "Wi-Fi" }, { id: "games", label: "Games" }, { id: "photos", label: "Photos" }];
 export function settingsTabs() {
   return TABS.map((t, i) => ({ ...t, x: RAIL_W + 44 + i * 146, y: 22, w: 134, h: 46 }));
 }
 function tabsSVG(active, d) {
-  const tabs = settingsTabs().filter((t) => (t.id !== "wifi" || d.wifiTab || active === "wifi") && (t.id !== "games" || d.gamesTab || active === "games"));
+  const tabs = settingsTabs().filter((t) => (t.id !== "wifi" || d.wifiTab || active === "wifi") && (t.id !== "games" || d.gamesTab || active === "games") && (t.id !== "photos" || d.photosTab || active === "photos"));
   return `<g font-family="${fontStack("inter")}">${tabs.map((t) => {
     const on = t.id === active;
     return `${rrect(t.x, t.y, t.w, t.h, 23, `fill="${on ? C.accentDim : "none"}" stroke="${on ? C.accent : C.cardEdge}" stroke-width="${on ? 2.5 : 1.5}"`)}
@@ -592,7 +592,41 @@ function pageGames(d) {
     <text x="${RAIL_W + 44}" y="${H - 30}" font-size="18" fill="${C.faint}">Game files live on the SD card in dash/games.</text></g>`;
 }
 export const GAMES_PAGE = { id: "games", label: "Games", render: (d) => tabsSVG("games", d) + pageGames(d), noScale: true, header: () => ({ left: "", right: "" }) };
-export const ALL_PAGES = () => [...PAGES, SETTINGS, LOGS, WIFI, GAMES_PAGE];
+
+// Photos: the screensaver (client saver.c), a slideshow of the pictures in SD dash/photos.
+// "set:saver=MIN" and "set:slide=SEC" are client settings; "saver:start" runs it at once.
+export const SAVER = [{ v: 0, name: "Off" }, { v: 2, name: "2 min" }, { v: 5, name: "5 min" }, { v: 15, name: "15 min" }];
+export const SLIDE = [{ v: 5, name: "5 sec" }, { v: 10, name: "10 sec" }, { v: 15, name: "15 sec" }, { v: 30, name: "30 sec" }, { v: 60, name: "1 min" }, { v: 300, name: "5 min" }];
+function buttonRow(list, y) {
+  const x0 = RAIL_W + 44, gap = 16, w = Math.floor((W - 44 - x0 - gap * (list.length - 1)) / list.length);
+  return list.map((b, i) => ({ ...b, x: x0 + i * (w + gap), y, w, h: 84 }));
+}
+export const saverButtons = () => buttonRow(SAVER, 138);
+export const slideButtons = () => buttonRow(SLIDE, 296);
+export const SAVER_START = { x: RAIL_W + 44, y: 418, w: 280, h: 76 };
+function pagePhotos(d) {
+  const x0 = RAIL_W + 44;
+  if (!d.photosTab) return `<text x="${x0}" y="140" font-family="${fontStack("inter")}" font-size="22" fill="${C.sub}">The photo screensaver needs newer mirror firmware.</text>`;
+  const S = SAVER_START, cy = S.y + S.h / 2;
+  const row = (title, buttons, cur, dflt) => {
+    const sel = buttons.some((b) => String(b.v) === cur) ? cur : dflt;
+    return `<text x="${x0}" y="${buttons[0].y - 18}" font-size="23" font-weight="700" fill="${C.ink}">${title}</text>` + buttons.map((b) => {
+      const on = String(b.v) === sel;
+      return `${rrect(b.x, b.y, b.w, b.h, 20, `fill="${on ? C.accentDim : C.card}" stroke="${on ? C.accent : C.cardEdge}" stroke-width="${on ? 3 : 1.5}"`)}
+      <text x="${b.x + b.w / 2}" y="${b.y + b.h / 2 + 11}" text-anchor="middle" font-size="30" font-weight="700" fill="${on ? C.accent : C.ink}">${b.name}</text>`;
+    }).join("");
+  };
+  return `<g font-family="${fontStack("inter")}">
+    ${row("Start the photo slideshow after this long without a touch", saverButtons(), d.saver, "5")}
+    ${row("Show each set of photos for", slideButtons(), d.slide, "15")}
+    ${rrect(S.x, S.y, S.w, S.h, S.h / 2, `fill="${C.accentDim}" stroke="${C.accent}" stroke-width="2"`)}
+    <path d="M${S.x + 46} ${cy - 14} l24 14 l-24 14 z" fill="${C.accent}"/>
+    <text x="${S.x + 92}" y="${cy + 10}" font-size="28" font-weight="700" fill="${C.ink}">Start now</text>
+    <text x="${x0}" y="540" font-size="20" fill="${C.sub}">Touch the screen to come back; that touch does nothing else.</text>
+    <text x="${x0}" y="570" font-size="18" fill="${C.faint}">The Mac copies the album to the SD card (dash/photos) and checks it for changes once a day.</text></g>`;
+}
+export const PHOTOS_PAGE = { id: "photos", label: "Photos", render: (d) => tabsSVG("photos", d) + pagePhotos(d), noScale: true, header: () => ({ left: "", right: "" }) };
+export const ALL_PAGES = () => [...PAGES, SETTINGS, LOGS, WIFI, GAMES_PAGE, PHOTOS_PAGE];
 
 // Top-right cog that opens Settings (tap target in tapTargets).
 const COG = { cx: W - 40, cy: 42, r: 17 };
@@ -728,12 +762,18 @@ export function tapTargets(v = 1) {
     // v6: on Settings and Logs the cog closes them ("back": the page Settings was opened from).
     // v7: the Wi-Fi tab (the device draws that page).
     // v8: the Games tab and its cards ("game:ID", the device runs the game).
-    const sp = v >= 8 ? ["settings", "logs", "wifi", "games"] : v >= 7 ? ["settings", "logs", "wifi"] : ["settings", "logs"];
+    // v9: the Photos tab (the screensaver) and "saver:start".
+    const sp = v >= 9 ? ["settings", "logs", "wifi", "games", "photos"] : v >= 8 ? ["settings", "logs", "wifi", "games"] : v >= 7 ? ["settings", "logs", "wifi"] : ["settings", "logs"];
     if (v >= 6) sp.forEach((on) => rows.push([W - 100, 0, 100, 100, "back", on]));
     rows.push([W - 100, 0, 100, 100, "settings"]);
     settingsTabs().filter((t) => sp.includes(t.id)).forEach((t) => sp.forEach((on) => rows.push([t.x, t.y, t.w, t.h, t.id, on])));
     if (v >= 3) rows.push(["!", "refresh", "logs", 10]);
     if (v >= 8) gameCards().forEach((g) => rows.push([g.x, g.y, g.w, g.h, `game:${g.id}`, "games"]));
+    if (v >= 9) {
+      saverButtons().forEach((b) => rows.push([b.x, b.y, b.w, b.h, `set:saver=${b.v}`, "photos"]));
+      slideButtons().forEach((b) => rows.push([b.x, b.y, b.w, b.h, `set:slide=${b.v}`, "photos"]));
+      rows.push([SAVER_START.x, SAVER_START.y, SAVER_START.w, SAVER_START.h, "saver:start", "photos"]);
+    }
     settingsCards().forEach((c) => rows.push([c.x, c.y, c.w, c.h, `set:font=${c.font.id}`, "settings"]));
     if (v >= 4) {  // v4: brightness and the list header (older clients would take them for pages)
       brightButtons().forEach((b) => rows.push([b.x, b.y, b.w, b.h, `set:bright=${b.pct}`, "settings"]));

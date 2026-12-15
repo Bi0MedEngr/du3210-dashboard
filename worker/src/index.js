@@ -213,6 +213,13 @@ async function stripState(env) {
   }
 }
 
+// Minutes from UTC to local time, now (daylight saving included).
+function tzMinutes(tz, now = new Date()) {
+  const p = Object.fromEntries(new Intl.DateTimeFormat("en-US", { timeZone: tz, year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "numeric", hourCycle: "h23" })
+    .formatToParts(now).map((x) => [x.type, Number(x.value)]));
+  return Math.round((Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute) - Math.floor(now / 60000) * 60000) / 60000);
+}
+
 // Open-Meteo updates every 15 minutes; keep a copy per isolate for 5.
 const WX = new Map();
 async function cachedWeather(cfg) {
@@ -256,6 +263,7 @@ export default {
     if (url.pathname === "/layout.txt") {
       const v = Number(url.searchParams.get("v")) || 1;
       let body = tapTargets(v);
+      if (v >= 9) body += `! tz ${tzMinutes(resolveConfig(url.search).tz)}\n`;  // the mirror's clock (screensaver)
       if (v >= 5 && keyOk(url, env)) body += launchLayout(await launchConfig(env));
       if (v >= 7 && keyOk(url, env)) body += stripLayout(body, v);
       return new Response(body, { headers: { "content-type": "text/plain", "cache-control": "no-store" } });
@@ -360,6 +368,9 @@ export default {
     data.bright = url.searchParams.get("bright");
     data.wifiTab = url.searchParams.get("wifi") === "1";
     data.gamesTab = url.searchParams.get("games") === "1";
+    data.photosTab = url.searchParams.get("photos") === "1";
+    data.saver = url.searchParams.get("saver");
+    data.slide = url.searchParams.get("slide");
     if (page === "music") {
       data.listMode = listMode, data.playlistsOk = playlistsOk, data.clientProgress = url.searchParams.get("np") === "1";
       data.music = music;
