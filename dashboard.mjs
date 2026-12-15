@@ -569,22 +569,25 @@ export const GAMES = [
   { id: "wolf", title: "WOLF 3D", sub: "Escape from Wolfenstein", note: "Shareware episode 1, 10 levels", color: "#c9a227" },
   { id: "duke", title: "DUKE", sub: "Duke Nukem: Shrapnel City", note: "1991 shareware episode, in DOSBox", color: "#3fb6e8" },
   { id: "quake2", title: "QUAKE II", sub: "Unit 1: Outer Base", note: "Demo, 3 levels, software renderer", color: "#9fbf3b" },
+  { id: "solitaire", title: "SOLITAIRE", sub: "Klondike", note: "Draw 1 or 3, drag or tap", color: "#35c28b" },
 ];
 export function gameCards() {
-  const w = (W - RAIL_W - 88 - 24) / 2;  // two columns of wide cards
-  return GAMES.map((g, i) => ({ ...g, x: RAIL_W + 44 + (i % 2) * (w + 24), y: 96 + Math.floor(i / 2) * 214, w, h: 196 }));
+  const w = Math.floor((W - RAIL_W - 88 - 48) / 3);  // three columns, two rows; whole pixels, the client reads %d
+  return GAMES.map((g, i) => ({ ...g, x: RAIL_W + 44 + (i % 3) * (w + 24), y: 96 + Math.floor(i / 3) * 214, w, h: 196 }));
 }
 function pageGames(d) {
   if (!d.gamesTab) return `<text x="${RAIL_W + 44}" y="140" font-family="${fontStack("inter")}" font-size="22" fill="${C.sub}">Games need newer mirror firmware.</text>`;
-  const cards = gameCards().map((g) => `${rrect(g.x, g.y, g.w, g.h, 22, `fill="${C.card}" stroke="${C.cardEdge}" stroke-width="2"`)}
-    <text x="${g.x + 32}" y="${g.y + 84}" font-size="62" font-weight="800" fill="${g.color}" letter-spacing="2">${esc(g.title)}</text>
-    <text x="${g.x + 34}" y="${g.y + 128}" font-size="24" font-weight="700" fill="${C.ink}">${esc(g.sub)}</text>
-    <text x="${g.x + 34}" y="${g.y + 162}" font-size="20" fill="${C.sub}">${esc(g.note)}</text>
-    ${rrect(g.x + g.w - 196, g.y + g.h / 2 - 29, 164, 58, 29, `fill="${C.accentDim}" stroke="${C.accent}" stroke-width="2"`)}
-    <path d="M${g.x + g.w - 152} ${g.y + g.h / 2 - 13} l22 13 l-22 13 z" fill="${C.accent}"/>
-    <text x="${g.x + g.w - 96}" y="${g.y + g.h / 2 + 9}" text-anchor="middle" font-size="24" font-weight="700" fill="${C.accent}">Play</text>`).join("");
+  const cards = gameCards().map((g) => {
+    const px = g.x + g.w - 52, py = g.y + 54;  // the play button, top right
+    return `${rrect(g.x, g.y, g.w, g.h, 22, `fill="${C.card}" stroke="${C.cardEdge}" stroke-width="2"`)}
+    <text x="${g.x + 26}" y="${g.y + 70}" font-size="46" font-weight="800" fill="${g.color}" letter-spacing="1">${esc(g.title)}</text>
+    <text x="${g.x + 28}" y="${g.y + 122}" font-size="23" font-weight="700" fill="${C.ink}">${esc(g.sub)}</text>
+    <text x="${g.x + 28}" y="${g.y + 158}" font-size="19" fill="${C.sub}">${esc(g.note)}</text>
+    <circle cx="${px}" cy="${py}" r="28" fill="${C.accentDim}" stroke="${C.accent}" stroke-width="2"/>
+    <path d="M${px - 8} ${py - 13} l22 13 l-22 13 z" fill="${C.accent}"/>`;
+  }).join("");
   return `<g font-family="${fontStack("inter")}">${cards}
-    <text x="${RAIL_W + 44}" y="${H - 60}" font-size="21" fill="${C.sub}">Left: move and turn (TURN \u2212 / + sets the speed). Right: fire, use or jump, weapon. EXIT returns here. No sound.</text>
+    <text x="${RAIL_W + 44}" y="${H - 60}" font-size="21" fill="${C.sub}">Action games: left side moves and turns (TURN \u2212 / + sets the speed), right side fires, uses, jumps. EXIT returns here. No sound.</text>
     <text x="${RAIL_W + 44}" y="${H - 30}" font-size="18" fill="${C.faint}">Game files live on the SD card in dash/games.</text></g>`;
 }
 export const GAMES_PAGE = { id: "games", label: "Games", render: (d) => tabsSVG("games", d) + pageGames(d), noScale: true, header: () => ({ left: "", right: "" }) };
