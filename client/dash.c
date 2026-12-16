@@ -636,6 +636,7 @@ static void touch_logical(int *lx, int *ly) {
 #define TOUCH_MOVE 2
 #define TOUCH_UP 4
 static int touch_quiet;  // the Wi-Fi keyboard is up: don't log where taps land
+static double last_active;  // last touch; see sleep.c
 static int touch_events(int *lx, int *ly) {
   struct input_event ev[32];
   int out = 0;
@@ -649,10 +650,10 @@ static int touch_events(int *lx, int *ly) {
         else if (e->code == ABS_MT_POSITION_Y || e->code == ABS_Y) ts.y = e->value, out |= ts.down ? TOUCH_MOVE : 0;
         else if (e->code == ABS_MT_TRACKING_ID) {
           if (e->value < 0 && ts.down) out |= TOUCH_UP, ts.down = 0;
-          else if (e->value >= 0 && !ts.down) out |= TOUCH_DOWN, ts.down = 1;
+          else if (e->value >= 0 && !ts.down) out |= TOUCH_DOWN, ts.down = 1, last_active = now_s();
         }
       } else if (e->type == EV_KEY && e->code == BTN_TOUCH) {
-        if (e->value && !ts.down) out |= TOUCH_DOWN, ts.down = 1;
+        if (e->value && !ts.down) out |= TOUCH_DOWN, ts.down = 1, last_active = now_s();
         else if (!e->value && ts.down) out |= TOUCH_UP, ts.down = 0;
       }
     }
@@ -1438,53 +1439,6 @@ static void launch_send(void) {
   pthread_mutex_unlock(&mu);
 }
 
-// ---- the power button on top of the mirror: a short press runs the "lock" button of the launch
-// pad (locks the Mac's screen). Its own thread, so it works from any page, the screensaver and
-// games. A long press is left to the hardware, which switches the mirror off.
-#define PWR_HOLD 1.0  // seconds; longer isn't a short press
-#define PWR_GAP 2.0   // a double press counts once
-static double pwr_down, pwr_sent;
-static int pwr_event(const struct input_event *e, double t) {  // 1 = a short press just ended
-  if (e->type != EV_KEY || e->code != KEY_POWER) return 0;
-  if (e->value == 1) return pwr_down = t, 0;
-  if (e->value || !pwr_down) return 0;
-  int hit = t - pwr_down < PWR_HOLD && (!pwr_sent || t - pwr_sent > PWR_GAP);
-  pwr_down = 0;
-  if (hit) pwr_sent = t;
-  return hit;
-}
-static void pwr_send(void) {
-  char h[48], pt[8];
-  pthread_mutex_lock(&mu);
-  snprintf(h, sizeof h, "%s", launch_host), snprintf(pt, sizeof pt, "%s", launch_port);
-  pthread_mutex_unlock(&mu);
-  size_t n;
-  uint8_t *r = *h ? http_get_at(h, pt, "/run?id=lock", &n, 8) : NULL;
-  logf_("power button: lock on %s:%s: %s", h, pt, r ? "ok" : "failed");
-  free(r);
-}
-static void *pwr_watch(void *arg) {
-  int fd = -1;
-  for (int i = 0; i < 12 && fd < 0; i++) {
-    char p[32], name[96] = "";
-    snprintf(p, sizeof p, "/dev/input/event%d", i);
-    if ((fd = open(p, O_RDONLY)) < 0) continue;
-    ioctl(fd, EVIOCGNAME(sizeof name), name);
-    if (!strstr(name, "-pek")) close(fd), fd = -1;  // the infrared input claims KEY_POWER too
-    else logf_("power button %s \"%s\"", p, name);
-  }
-  if (fd < 0) return logf_("no power button found"), arg;
-  struct input_event e;
-  for (;;) {
-    ssize_t n = read(fd, &e, sizeof e);
-    if (n < 0 && errno == EINTR) continue;
-    if (n != sizeof e) break;
-    if (pwr_event(&e, now_s())) pwr_send();
-  }
-  close(fd);
-  return arg;
-}
-
 // ---- rearranging: long-press a tile to lift it, drag, drop. The device reorders the page and its
 // tap targets at once (all cells are the same size), then tells the Mac (/move?id=&to=), which
 // rewrites its button file and re-registers; the layout is reloaded shortly after.
@@ -1759,6 +1713,7 @@ static pthread_cond_t wake = PTHREAD_COND_INITIALIZER;
 static int bad;  // the page on screen could not be fetched
 
 static int saver_on;  // the screensaver is up (guarded by mu)
+#include "sleep.c"
 #include "saver.c"
 
 // Games (Settings > Games): SD dash/games/NAME.sh starts a game that takes over the screen
@@ -1779,6 +1734,9 @@ static void run_game(const char *name) {
   for (int i = 0; i < npages; i++) free(pages[i].rgb), pages[i].rgb = NULL;  // the PNGs stay
   free(rad.scratch), rad.scratch = NULL, rad.scratch_of = -1;  // the small RLE frames stay
   pthread_mutex_unlock(&mu);
+  pthread_mutex_lock(&mu);
+  in_game = 1;
+  pthread_mutex_unlock(&mu);
   pid_t pid = fork();
   if (pid == 0) {
     setpriority(PRIO_PROCESS, 0, 0);
@@ -1790,8 +1748,9 @@ static void run_game(const char *name) {
   int st = 0;
   if (pid > 0) waitpid(pid, &st, 0);
   logf_("game %s: ended (%d)", name, WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+  last_active = now_s();
   pthread_mutex_lock(&mu);
-  kick = 1;
+  in_game = 0, kick = 1;
   pthread_cond_signal(&wake);
   pthread_mutex_unlock(&mu);
   struct pollfd pf = {.fd = ts.fd, .events = POLLIN};  // drop touches queued meanwhile
@@ -1813,6 +1772,7 @@ static void *fetcher(void *arg) {
       page_t *p = page_slot(cur);
       int on_radar = !strcmp(cur, "radar");
       if (!ntaps && t >= layout_at) job = 4;
+      else if (asleep) job = t >= layout_at ? 4 : 0;  // the clock's time zone, and where the Mac is
       else if (saver_on) job = t >= layout_at ? 4 : t >= usage_due ? 11 : 0;  // just the layout (the saver's clock) and its usage bars
       else if (*pending_act) job = 5;
       else if (*pending_launch) job = 9;
@@ -1978,8 +1938,11 @@ int main(int argc, char **argv) {
     snprintf(key_q, sizeof key_q, "&key=%s", key);
   snprintf(settings_sd, sizeof settings_sd, "%s/dash/settings", sd);
   settings_load();
+  light_init();
   backlight();
   load_layout();
+  last_active = now_s();
+  if (!pipe(poke_fd)) fcntl(poke_fd[0], F_SETFL, O_NONBLOCK), fcntl(poke_fd[1], F_SETFL, O_NONBLOCK);
   pthread_t th;
   if (pthread_create(&th, NULL, fetcher, NULL)) return logf_("pthread_create failed"), 1;
   pthread_t pw;
@@ -2031,6 +1994,18 @@ int main(int argc, char **argv) {
       snprintf(page, sizeof page, "%s", back_page), snprintf(want, sizeof want, "%s", page);
       kick = 1, bad = 0, need = 1, shown_rgen = 0;
       pthread_cond_signal(&wake);
+      pthread_mutex_unlock(&mu);
+      continue;
+    }
+    int nap = 0;
+    if (!splash && !ts.down) {
+      pthread_mutex_unlock(&mu);
+      if ((nap = sleep_due())) sleep_run(nap, sd);
+      pthread_mutex_lock(&mu);
+    }
+    if (nap) {
+      need = 1, shown_rgen = 0, last_touch = ip_seen = now_s();
+      ls.touched = -1e9, ls.vel = 0, ls.anim = 0;
       pthread_mutex_unlock(&mu);
       continue;
     }
@@ -2207,8 +2182,7 @@ int main(int argc, char **argv) {
       int r = (int)((rnext - now_s()) * 1000);
       wait_ms = r < 0 ? 0 : r < wait_ms ? r : wait_ms;
     }
-    struct pollfd pf = {.fd = ts.fd, .events = POLLIN};
-    if (ts.fd >= 0 && poll(&pf, 1, wait_ms) > 0) {
+    if (touch_poll(wait_ms)) {
       int x = 0, y = 0, ev = touch_events(&x, &y);
       double tn = now_s();
       last_touch = tn;
@@ -2394,8 +2368,6 @@ int main(int argc, char **argv) {
           }
         }
       }
-    } else if (ts.fd < 0) {
-      usleep(wait_ms * 1000);
     }
   }
 }

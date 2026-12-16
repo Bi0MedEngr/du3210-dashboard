@@ -76,10 +76,37 @@ int main(int argc, char **argv) {
   up.value = 0, other.code = KEY_VOLUMEUP, held.value = 2;
   check("release without a press", !pwr_event(&up, 9));
   check("short press", !pwr_event(&dn, 10) && pwr_event(&up, 10.15));
-  check("double press counts once", !pwr_event(&dn, 10.4) && !pwr_event(&up, 10.5));
-  check("another one later", !pwr_event(&dn, 13) && pwr_event(&up, 13.2));
+  check("second press of a pair", !pwr_event(&dn, 10.3) && pwr_event(&up, 10.45) == 2);
+  check("a third starts over", !pwr_event(&dn, 10.6) && pwr_event(&up, 10.7) == 1);
+  check("slow second press is a new one", !pwr_event(&dn, 13) && pwr_event(&up, 13.2) == 1);
   check("long press ignored", !pwr_event(&dn, 20) && !pwr_event(&held, 20.5) && !pwr_event(&up, 21.5));
   check("other keys ignored", !pwr_event(&other, 30));
+  // sleep: times are Wed 2026-12-16, seconds since 1970 local
+  long long wed = 1797379200;
+  check("work hours", work_time(wed + 8 * 3600) && work_time(wed + 17 * 3600 - 1) && !work_time(wed + 8 * 3600 - 1) && !work_time(wed + 17 * 3600));
+  check("weekend", work_time(wed + 2 * 86400 + 43200) && !work_time(wed + 3 * 86400 + 43200) && !work_time(wed + 4 * 86400 + 43200) && work_time(wed + 5 * 86400 + 43200));
+  pipe(poke_fd), fcntl(poke_fd[0], F_SETFL, O_NONBLOCK);
+  long long utc0 = clk_utc;
+  double at0 = clk_at;
+  clk_at = now_s(), last_active = now_s() - 3500, clk_utc = wed + 20 * 3600 + 6 * 3600;
+  check("evening, idle 58 min: awake", !sleep_due());
+  last_active -= 101, check("evening, idle an hour: sleep", sleep_due() == 2);
+  clk_utc = wed + 12 * 3600 + 6 * 3600, check("noon, idle an hour: awake", !sleep_due());
+  clk_utc = 0, check("time unknown: awake", !sleep_due());
+  clk_utc = wed + 8 * 3600 + 6 * 3600 - 2;  // 7:59:58
+  double s0 = now_s();
+  sleep_run(2, "/nonexistent"), s0 = now_s() - s0;
+  check("wakes when the work day starts", s0 > 1.5 && s0 < 4 && !asleep && !sleep_due());
+  check("double press asks for sleep", pwr_action(2, 100) == PWR_SLEEP && sleep_due() == 1);
+  asleep = 1, check("asleep: a press wakes, no lock", pwr_action(1, 200) == PWR_WAKE && want_wake);
+  asleep = want_wake = want_sleep = 0, check("and its second press does nothing", pwr_action(2, 200.3) == PWR_NONE && !sleep_due());
+  in_game = 1, check("game: locks, never sleeps", pwr_action(1, 300) == PWR_LOCK && pwr_action(2, 300.3) == PWR_NONE && !sleep_due());
+  in_game = 0;
+  pthread_t ft;
+  down_at = 1, up_at = 1.1, pthread_create(&ft, NULL, finger, NULL), clk_utc = wed + 20 * 3600 + 6 * 3600;
+  s0 = now_s(), sleep_run(1, "/nonexistent"), s0 = now_s() - s0, pthread_join(ft, NULL);
+  check("a touch wakes it and is spent", s0 > 0.9 && s0 < 2 && touch_events(&x, &y) == 0 && !sleep_due());
+  clk_utc = utc0, clk_at = at0;
   // nothing to show
   setenv("DASH_PHOTOS", "/nonexistent", 1);
   check("no folder: returns 0", saver_run("/nonexistent") == 0 && !saver_on);

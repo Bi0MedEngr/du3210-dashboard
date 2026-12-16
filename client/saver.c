@@ -210,7 +210,7 @@ static void sv_blend_row(uint32_t *o, const uint32_t *p, const uint32_t *q, int 
 static int sv_touched(int ms) {
   struct pollfd pf = {.fd = ts.fd, .events = POLLIN};
   if (ts.fd < 0) return usleep(ms * 1000), 0;
-  if (poll(&pf, 1, ms) <= 0) return 0;
+  if (!touch_poll(ms)) return 0;
   int x, y, ev = touch_events(&x, &y);
   if (!ev) return 0;
   double t0 = now_s();
@@ -253,7 +253,7 @@ static int saver_run(const char *sd) {
       fails = 0;
     }
     while (!stop && now_s() < until) {
-      stop = sv_touched(200);
+      stop = sv_touched(200) || sleep_due();
       int m = ck_minute();
       if (!stop && shown && m != minute) {
         ck_erase(cur), ck_draw(cur, minute = m);
@@ -284,7 +284,7 @@ static int saver_run(const char *sd) {
         }
       present();
       frames++;
-      stop = sv_touched(0);
+      stop = sv_touched(0) || sleep_due();
     }
     fade_s += now_s() - t0;
     if (stop) break;
