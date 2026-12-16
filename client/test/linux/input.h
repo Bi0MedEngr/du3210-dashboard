@@ -8,6 +8,8 @@ struct input_absinfo { int32_t value, minimum, maximum, fuzz, flat, resolution; 
 #define EV_KEY 1
 #define EV_ABS 3
 #define BTN_TOUCH 0x14a
+#define KEY_VOLUMEUP 115
+#define KEY_POWER 116
 #define ABS_X 0
 #define ABS_Y 1
 #define ABS_MT_POSITION_X 0x35

@@ -1438,6 +1438,53 @@ static void launch_send(void) {
   pthread_mutex_unlock(&mu);
 }
 
+// ---- the power button on top of the mirror: a short press runs the "lock" button of the launch
+// pad (locks the Mac's screen). Its own thread, so it works from any page, the screensaver and
+// games. A long press is left to the hardware, which switches the mirror off.
+#define PWR_HOLD 1.0  // seconds; longer isn't a short press
+#define PWR_GAP 2.0   // a double press counts once
+static double pwr_down, pwr_sent;
+static int pwr_event(const struct input_event *e, double t) {  // 1 = a short press just ended
+  if (e->type != EV_KEY || e->code != KEY_POWER) return 0;
+  if (e->value == 1) return pwr_down = t, 0;
+  if (e->value || !pwr_down) return 0;
+  int hit = t - pwr_down < PWR_HOLD && (!pwr_sent || t - pwr_sent > PWR_GAP);
+  pwr_down = 0;
+  if (hit) pwr_sent = t;
+  return hit;
+}
+static void pwr_send(void) {
+  char h[48], pt[8];
+  pthread_mutex_lock(&mu);
+  snprintf(h, sizeof h, "%s", launch_host), snprintf(pt, sizeof pt, "%s", launch_port);
+  pthread_mutex_unlock(&mu);
+  size_t n;
+  uint8_t *r = *h ? http_get_at(h, pt, "/run?id=lock", &n, 8) : NULL;
+  logf_("power button: lock on %s:%s: %s", h, pt, r ? "ok" : "failed");
+  free(r);
+}
+static void *pwr_watch(void *arg) {
+  int fd = -1;
+  for (int i = 0; i < 12 && fd < 0; i++) {
+    char p[32], name[96] = "";
+    snprintf(p, sizeof p, "/dev/input/event%d", i);
+    if ((fd = open(p, O_RDONLY)) < 0) continue;
+    ioctl(fd, EVIOCGNAME(sizeof name), name);
+    if (!strstr(name, "-pek")) close(fd), fd = -1;  // the infrared input claims KEY_POWER too
+    else logf_("power button %s \"%s\"", p, name);
+  }
+  if (fd < 0) return logf_("no power button found"), arg;
+  struct input_event e;
+  for (;;) {
+    ssize_t n = read(fd, &e, sizeof e);
+    if (n < 0 && errno == EINTR) continue;
+    if (n != sizeof e) break;
+    if (pwr_event(&e, now_s())) pwr_send();
+  }
+  close(fd);
+  return arg;
+}
+
 // ---- rearranging: long-press a tile to lift it, drag, drop. The device reorders the page and its
 // tap targets at once (all cells are the same size), then tells the Mac (/move?id=&to=), which
 // rewrites its button file and re-registers; the layout is reloaded shortly after.
@@ -1766,7 +1813,7 @@ static void *fetcher(void *arg) {
       page_t *p = page_slot(cur);
       int on_radar = !strcmp(cur, "radar");
       if (!ntaps && t >= layout_at) job = 4;
-      else if (saver_on) job = t >= layout_at ? 4 : 0;  // just the layout, for the saver's clock
+      else if (saver_on) job = t >= layout_at ? 4 : t >= usage_due ? 11 : 0;  // just the layout (the saver's clock) and its usage bars
       else if (*pending_act) job = 5;
       else if (*pending_launch) job = 9;
       else if (*pending_move) job = 10;
@@ -1858,6 +1905,8 @@ static void *fetcher(void *arg) {
     } else if (job == 10) {
       launch_move_send();
       continue;
+    } else if (job == 11) {
+      usage_fetch();
     } else if (job == 7) {
       digits_fetch();
     } else if (job == 8) {  // poll the player (cheap) instead of redrawing the page
@@ -1933,6 +1982,8 @@ int main(int argc, char **argv) {
   load_layout();
   pthread_t th;
   if (pthread_create(&th, NULL, fetcher, NULL)) return logf_("pthread_create failed"), 1;
+  pthread_t pw;
+  if (!pthread_create(&pw, NULL, pwr_watch, NULL)) pthread_detach(pw);
 
   char page[24] = "weather", back_page[24] = "weather";  // back_page: where the cog returns from Settings
   unsigned shown_gen = 0, shown_rgen = 0, shown_lgen = 0, shown_npgen = 0, shown_lggen = 0;

@@ -124,6 +124,70 @@ static void ck_erase(uint32_t *px) {
   for (int y = 0; y < CK_H; y++) memcpy(px + (CK_Y + y) * LW + CK_X, ck_under + y * CK_W, CK_W * 4);
 }
 
+// ---- Claude usage: two thin bars in the bottom left corner (5-hour over 7-day), in the gauge colors.
+// The fetch thread asks /usage.txt once a minute while the saver is up.
+#define GB_X 24
+#define GB_W 400
+#define GB_BAR 7
+#define GB_Y (LH - 27)  // first row of the strip: 1 px shade, bar, gap, bar, 1 px shade
+#define GB_H (2 * GB_BAR + 5)
+#define GB_OLD 900  // seconds without an answer before the bars go away
+typedef struct { int pct[2]; uint32_t col[2]; } gauge_t;  // pct -1 = not known
+static gauge_t usage = {{-1, -1}, {0, 0}};                 // guarded by mu, like the two below
+static double usage_at, usage_due;
+static uint32_t gb_under[GB_W * GB_H];
+
+static void usage_parse(const char *b, gauge_t *g) {
+  *g = (gauge_t){{-1, -1}, {0, 0}};
+  for (const char *l = b; l && *l; l = strchr(l, '\n'), l = l ? l + 1 : NULL) {
+    char id[8];
+    int pct;
+    unsigned c;
+    if (sscanf(l, "%7s %d %6x", id, &pct, &c) != 3 || pct < 0 || pct > 100) continue;
+    int k = !strcmp(id, "five") ? 0 : !strcmp(id, "week") ? 1 : -1;
+    if (k >= 0) g->pct[k] = pct, g->col[k] = pack(c >> 16 & 255, c >> 8 & 255, c & 255);
+  }
+}
+static void usage_fetch(void) {
+  size_t n;
+  char *b = (char *)http_get("/usage.txt?v=1", &n);
+  gauge_t g;
+  if (b) b = realloc(b, n + 1), b[n] = 0, usage_parse(b, &g);
+  pthread_mutex_lock(&mu);
+  if (b) usage = g, usage_at = now_s();
+  usage_due = now_s() + (b ? 60 : 15);
+  pthread_mutex_unlock(&mu);
+  free(b);
+}
+static gauge_t usage_now(void) {
+  pthread_mutex_lock(&mu);
+  gauge_t g = usage;
+  if (!usage_at || now_s() - usage_at > GB_OLD) g = (gauge_t){{-1, -1}, {0, 0}};
+  pthread_mutex_unlock(&mu);
+  return g;
+}
+static void gb_pill(uint32_t *px, double x0, double y0, double w, double h, uint32_t c, int alpha) {  // round ends
+  double r = h / 2;
+  for (int y = (int)y0; y < y0 + h; y++)
+    for (int x = (int)x0; x < x0 + w; x++) {
+      double cx = x + 0.5, dx = cx < x0 + r ? x0 + r - cx : cx > x0 + w - r ? cx - (x0 + w - r) : 0;
+      int a = (dx > 0 ? cov(hypot(dx, y + 0.5 - y0 - r) - r) : 256) * alpha >> 8;
+      if (a > 0) px[y * LW + x] = sv_mix(px[y * LW + x], c, a);
+    }
+}
+static void gb_draw(uint32_t *px, const gauge_t *g) {  // saves what's under it first
+  for (int y = 0; y < GB_H; y++) memcpy(gb_under + y * GB_W, px + (GB_Y + y) * LW + GB_X, GB_W * 4);
+  for (int k = 0; k < 2; k++) {
+    if (g->pct[k] < 0) continue;
+    int y = GB_Y + 1 + k * (GB_BAR + 3), w = (GB_W - 2) * g->pct[k] / 100;
+    gb_pill(px, GB_X, y - 1, GB_W, GB_BAR + 2, pack(8, 12, 22), 110);  // the track, so it shows on a bright picture
+    if (g->pct[k]) gb_pill(px, GB_X + 1, y, w < GB_BAR ? GB_BAR : w, GB_BAR, g->col[k], 215);
+  }
+}
+static void gb_erase(uint32_t *px) {
+  for (int y = 0; y < GB_H; y++) memcpy(px + (GB_Y + y) * LW + GB_X, gb_under + y * GB_W, GB_W * 4);
+}
+
 // ---- drawing
 static int sv_plain(void) { return fb.rot == 0 && fb.v.bits_per_pixel == 32 && fb.v.xres >= LW && fb.v.yres >= LH; }
 static void sv_rows(const uint32_t *px, int x0, int y0, int w, int h) {
@@ -164,7 +228,9 @@ static int saver_run(const char *sd) {
   if (!sv_name || !sv_scan()) return free(sv_name), sv_name = NULL, sv_n = 0, 0;
   logf_("photos: start, %d pictures", sv_n);
   pthread_mutex_lock(&mu);
-  saver_on = 1;  // the fetch thread rests: nothing it fetches is on screen
+  saver_on = 1;  // the fetch thread rests: nothing it fetches is on screen but the usage bars
+  usage_due = 0;
+  pthread_cond_signal(&wake);
   for (int i = 0; i < npages; i++)
     if (pages[i].png) free(pages[i].rgb), pages[i].rgb = NULL;
   pthread_mutex_unlock(&mu);
@@ -174,6 +240,7 @@ static int saver_run(const char *sd) {
   uint32_t *cur = malloc(LW * LH * 4), *next = NULL, row[LW];
   for (int y = 0; cur && y < LH; y++) memcpy(cur + y * LW, fb.vis + (size_t)y * fb.f.line_length, LW * 4);  // fade from the page
   int shown = 0, fails = 0, frames = 0, stop = !cur, minute = -1;
+  gauge_t gauge = usage_now();
   double hold = sv_hold(), until = 0, fade_s = 0, load_s = 0;
   while (!stop) {
     if (!next) {  // decode ahead, right after a picture went up
@@ -194,10 +261,19 @@ static int saver_run(const char *sd) {
         present_rect[0] = CK_X, present_rect[1] = CK_Y, present_rect[2] = CK_W, present_rect[3] = CK_H;
         present();
       }
+      gauge_t g = usage_now();
+      if (!stop && shown && memcmp(&g, &gauge, sizeof g)) {
+        gauge = g;
+        gb_erase(cur), gb_draw(cur, &gauge);
+        sv_rows(cur, GB_X, GB_Y, GB_W, GB_H);
+        present_rect[0] = GB_X, present_rect[1] = GB_Y, present_rect[2] = GB_W, present_rect[3] = GB_H;
+        present();
+      }
       sd_check(sd);
     }
     if (stop) break;
     ck_draw(next, minute = ck_minute());
+    gauge = usage_now(), gb_draw(next, &gauge);
     double t0 = now_s(), t;
     while (!stop && (t = (now_s() - t0) / SV_FADE) < 1) {
       int a = (int)(255 * t * t * (3 - 2 * t));

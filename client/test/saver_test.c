@@ -58,6 +58,28 @@ int main(int argc, char **argv) {
   for (int i = 0; i < LW; i++) p[i] = 0xff000000, q[i] = 0xffffffff;
   sv_blend_row(o, p, q, 255), check("blend 255", o[0] == 0xffffffff && o[LW - 1] == 0xffffffff);
   sv_blend_row(o, p, q, 128), check("blend 128, alpha kept", (o[5] & 0xff) >= 127 && (o[5] & 0xff) <= 129 && o[5] >> 24 == 0xff);
+  // Claude usage bars
+  gauge_t g;
+  usage_parse("five 16 34c759\nweek 92 ff3b30\n", &g);
+  check("usage parsed", g.pct[0] == 16 && g.pct[1] == 92 && g.col[1] == pack(0xff, 0x3b, 0x30));
+  usage_parse("none\n", &g), check("no usage", g.pct[0] == -1 && g.pct[1] == -1);
+  usage_parse("five 900 34c759\nweek 7", &g), check("bad usage ignored", g.pct[0] == -1 && g.pct[1] == -1);
+  check("no bars before the first answer", usage_now().pct[0] == -1);
+  uint32_t *pic = malloc(LW * LH * 4), *was = malloc(LW * LH * 4);
+  for (int i = 0; i < LW * LH; i++) was[i] = pic[i] = 0xff000000 | i * 2654435761u >> 8;
+  for (int k = 0; k <= 100; k++) g = (gauge_t){{k, 100 - k}, {pack(0, 200, 80), pack(0, 200, 80)}}, gb_draw(pic, &g), gb_erase(pic);
+  check("bars leave no trace", !memcmp(pic, was, LW * LH * 4));
+  free(pic), free(was);
+  usage_parse("five 47 34c759\nweek 72 ffb24a\n", &usage), usage_at = now_s();
+  // the power button
+  struct input_event dn = {.type = EV_KEY, .code = KEY_POWER, .value = 1}, up = dn, other = dn, held = dn;
+  up.value = 0, other.code = KEY_VOLUMEUP, held.value = 2;
+  check("release without a press", !pwr_event(&up, 9));
+  check("short press", !pwr_event(&dn, 10) && pwr_event(&up, 10.15));
+  check("double press counts once", !pwr_event(&dn, 10.4) && !pwr_event(&up, 10.5));
+  check("another one later", !pwr_event(&dn, 13) && pwr_event(&up, 13.2));
+  check("long press ignored", !pwr_event(&dn, 20) && !pwr_event(&held, 20.5) && !pwr_event(&up, 21.5));
+  check("other keys ignored", !pwr_event(&other, 30));
   // nothing to show
   setenv("DASH_PHOTOS", "/nonexistent", 1);
   check("no folder: returns 0", saver_run("/nonexistent") == 0 && !saver_on);

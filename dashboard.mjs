@@ -742,6 +742,12 @@ function miniGauge(c, cy) {
   return `<g data-page="claude" style="cursor:pointer">${one(c.five, RAIL_W / 2 - 32, "5H")}${one(c.week, RAIL_W / 2 + 32, "7D")}</g>`;
 }
 
+// The same two gauges as text, for the device's screensaver bars: "five PCT RRGGBB" / "week ...".
+export function usageText(c) {
+  const row = (id, w) => (w ? `${id} ${Math.max(0, Math.min(100, Math.round(w.pct)))} ${(c.age > STALE_S ? C.faint : level(w.pct)).slice(1)}\n` : "");
+  return c ? row("five", c.five) + row("week", c.week) : "";
+}
+
 const railTop = () => (PAGES.length > 4 ? 76 : 96);
 const railSlotH = () => Math.min(128, Math.floor((H - railTop() - 8) / PAGES.length));
 

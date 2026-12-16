@@ -26,7 +26,7 @@ import gothicR from "../../fonts/UnifrakturMaguntia-Regular.ttf";
 import gothicB from "../../fonts/UnifrakturMaguntia-Bold.ttf";
 import neonR from "../../fonts/Monoton-Regular.ttf";
 import neonB from "../../fonts/Monoton-Bold.ttf";
-import { renderSVG, ALL_PAGES, FONTS, tapTargets, RADAR, radarLabelsSVG, LIST, LIST_COLORS, listTileSVG, trackRows, playlistTileRows, NP, NP_COLORS, digitCells, digitsSVG, launchTiles, LAUNCH_MAX, LAUNCH, LAUNCH_ICON_IDS, LOGBOX, glyphSheetSVG, LOG_COLORS, logLinesTxt, STRIP_PAGES, stripTargets } from "../../dashboard.mjs";
+import { renderSVG, ALL_PAGES, FONTS, tapTargets, RADAR, radarLabelsSVG, LIST, LIST_COLORS, listTileSVG, trackRows, playlistTileRows, NP, NP_COLORS, digitCells, digitsSVG, launchTiles, LAUNCH_MAX, LAUNCH, LAUNCH_ICON_IDS, LOGBOX, glyphSheetSVG, LOG_COLORS, logLinesTxt, STRIP_PAGES, stripTargets, usageText } from "../../dashboard.mjs";
 import { resolveConfig, getWeather, buildData, SAMPLE, buildClaude, buildLogs, radarCapsUrl, radarFrameUrl, radarTimes, radarLabel, RADAR_TIME } from "../../data.mjs";
 import radarBasePng from "../assets/radar_base.png";
 import RADAR_AREA from "../assets/radar_area.json";
@@ -267,6 +267,10 @@ export default {
       if (v >= 5 && keyOk(url, env)) body += launchLayout(await launchConfig(env));
       if (v >= 7 && keyOk(url, env)) body += stripLayout(body, v);
       return new Response(body, { headers: { "content-type": "text/plain", "cache-control": "no-store" } });
+    }
+    if (url.pathname === "/usage.txt") {  // the screensaver's Claude bars (client saver.c)
+      if (!keyOk(url, env)) return new Response("unauthorized\n", { status: 401 });
+      return new Response(usageText(await claudeUsage(env, resolveConfig(url.search))) || "none\n", { headers: { "content-type": "text/plain", "cache-control": "no-store" } });
     }
     if (url.pathname === "/launch/register") return launchRegister(request, url, env);
     if (url.pathname === "/launch/logo") return launchLogo(request, url, env);
