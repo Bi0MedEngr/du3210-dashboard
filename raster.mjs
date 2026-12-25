@@ -34,7 +34,7 @@ const BAYER = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5].map((v) => 
 // Colors of the shared pages that mean something: solid, not dithered.
 const SOLID = new Map([[0x4cd97b, 0x008000], [0xffc83d, 0xffff00], [0xff5a5a, 0xff0000], [0x5d6a80, 0x808080],
   [0xe2452c, 0xff0000], [0xc9a227, 0x808000], [0x3fb6e8, 0x008080], [0x9fbf3b, 0x008000], [0x35c28b, 0x800080], [0xe9eef7, 0x0000ff], [0x70bef5, 0x000080],
-  [0xff7a4d, 0x800000], [0xb98cff, 0xff00ff], [0xffd166, 0x000000]]);  // the games' names
+  [0xff7a4d, 0x800000], [0xb98cff, 0xff00ff], [0xffd166, 0x000000], [0xff9a3c, 0xff0000], [0xe8503a, 0x800000]]);  // the games' names
 for (const c of VGA) SOLID.set(c, c);
 // Any other color: the two of the sixteen that mix to it best, and how much of the second. Two that
 // are far apart cost extra, they make noise.

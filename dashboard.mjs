@@ -715,6 +715,8 @@ export const GAMES = [
   { id: "lightsout", title: "LIGHTS OUT", sub: "50 levels and random", note: "Turn every light off", color: "#ff7a4d" },
   { id: "hexa", title: "HEXA STACK", sub: "Sort the colors", note: "Ten of a color leave the board", color: "#b98cff" },
   { id: "wordsearch", title: "WORD SEARCH", sub: "30 puzzles", note: "Drag across a word", color: "#ffd166" },
+  { id: "scorch", title: "SCORCHED", sub: "Scorched Earth 1.5", note: "The Mother of All Games, 1995", color: "#ff9a3c" },
+  { id: "descent2", title: "DESCENT II", sub: "Interactive Demo", note: "Stick turns, THRUST flies, 1995", color: "#e8503a" },
 ];
 export function gameCards() {
   const w = Math.floor((W - RAIL_W - 88 - 48) / 3);  // three columns, four rows (12 games); whole pixels, the client reads %d
