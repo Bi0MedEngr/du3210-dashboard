@@ -20,8 +20,15 @@ Logos: each button shows a real logo when one can be found ("logo" overrides: an
 a path, a page or image URL, or "none"; "logo_pad": true insets a transparent logo on white): an app's or file's own icon from macOS, or a website's
 apple-touch-icon / favicon. They are uploaded to the Worker once (by hash).
 
+Pads: phones and tablets can show the buttons too, at http://THIS-MAC:PORT/pad (pad.html; the
+Android kiosk app in android/ opens it). Each has its own key and button set in
+~/.config/du3210-launchpad/pads.json:
+  {"NAME": {"title": "elgringo", "key_file": "path", "buttons": "main" or [its own list]}}
+A pad's key runs only that pad's buttons.
+
 Standard library only.
 """
+import calendar
 import hashlib
 import hmac
 import html.parser
@@ -38,12 +45,24 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 CONFIG = os.path.expanduser(os.environ.get("LAUNCHPAD_CONFIG", "~/.config/du3210-launchpad/buttons.json"))
+PADS = os.path.join(os.path.dirname(CONFIG), "pads.json")
+PAD_HTML = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pad.html")
 TYPES = {"open", "shortcut", "shell", "applescript", "keys"}
 ID_RE = re.compile(r"^[a-z0-9_-]{1,24}$")
 
 
 def log(*a):
     print(time.strftime("%H:%M:%S"), *a, flush=True)
+
+
+def good_buttons(items):
+    buttons = []
+    for b in items:
+        if not ID_RE.match(str(b.get("id", ""))) or b.get("type") not in TYPES or not b.get("value"):
+            log("config: skipping bad button", b.get("id"))
+            continue
+        buttons.append(b)
+    return buttons
 
 
 class State:
@@ -60,12 +79,7 @@ class State:
             return False
         with open(CONFIG) as f:
             cfg = json.load(f)
-        buttons = []
-        for b in cfg.get("buttons", []):
-            if not ID_RE.match(str(b.get("id", ""))) or b.get("type") not in TYPES or not b.get("value"):
-                log("config: skipping bad button", b.get("id"))
-                continue
-            buttons.append(b)
+        buttons = good_buttons(cfg.get("buttons", []))
         cfg["buttons"] = buttons[:40]  # the Launch page is 10 x 4
         with open(os.path.expanduser(cfg["key_file"])) as f:
             key = f.read().strip()
@@ -134,22 +148,132 @@ def move_button(bid, to):
     return 200, "ok"  # the register loop sees the new file within 2 s and re-registers
 
 
+# ---- pads (phones and tablets)
+class Pads:
+    def __init__(self):
+        self.lock, self.mtime, self.pads = threading.Lock(), None, {}
+
+    def get(self):
+        """{name: {"title", "key", "buttons": None for the main list, or a list}}"""
+        with self.lock:
+            try:
+                mt = os.path.getmtime(PADS)
+            except OSError:
+                return {}
+            if mt != self.mtime:
+                self.mtime = mt
+                try:
+                    with open(PADS) as f:
+                        raw = json.load(f)
+                    pads = {}
+                    for name, p in raw.items():
+                        with open(os.path.expanduser(p["key_file"])) as f:
+                            key = f.read().strip()
+                        if not ID_RE.match(name) or len(key) < 16:
+                            log("pads: skipping", name)
+                            continue
+                        own = p.get("buttons", "main")
+                        pads[name] = {"title": p.get("title", "elgringo"), "key": key,
+                                      "buttons": None if own == "main" else good_buttons(own)}
+                    self.pads = pads
+                    log(f"pads: {', '.join(pads) or 'none'}")
+                except Exception as e:  # keep the last good set
+                    log("pads:", e)
+            return self.pads
+
+
+PD = Pads()
+
+
+def pad_buttons(name, pad, cfg):
+    """(button, logo) pairs; a pad's own buttons keep their logos under NAME/ID."""
+    own = pad["buttons"] is not None
+    return [(b, LOGOS.get(f"{name}/{b['id']}" if own else b["id"])) for b in (pad["buttons"] if own else cfg["buttons"])]
+
+
+def pad_hello(name, nonce):
+    """Proof for a pad that this is its Mac, so it never sends its key to a stranger."""
+    pad = PD.get().get(name)
+    with ST.lock:
+        cfg = ST.cfg
+    if not pad or not cfg or not re.match(r"^[0-9a-f]{32}$", nonce) or not is_host(cfg, NAME):
+        return None
+    port = cfg.get("port", 8765)
+    mac = hmac.new(pad["key"].encode(), f"here {name} {nonce} {port}".encode(), hashlib.sha256).hexdigest()
+    return f"elgringo! {port} {mac}"
+
+
+def discovery(port):
+    """Answers a pad's UDP broadcast "elgringo? NAME NONCE"."""
+    while True:
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.bind(("0.0.0.0", port))
+            while True:
+                msg, addr = s.recvfrom(200)
+                parts = msg.decode("ascii", "replace").split()
+                if len(parts) == 3 and parts[0] == "elgringo?":
+                    reply = pad_hello(parts[1], parts[2])
+                    if reply:
+                        s.sendto(reply.encode(), addr)
+        except OSError as e:
+            log("discovery:", e)
+            time.sleep(10)
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
-    def reply(self, code, text):
-        body = (text + "\n").encode()
+    def reply(self, code, text, ctype="text/plain", cache="no-store"):
+        body = text if isinstance(text, bytes) else (text + "\n").encode()
         self.send_response(code)
-        self.send_header("content-type", "text/plain")
+        self.send_header("content-type", ctype)
+        self.send_header("cache-control", cache)
         self.send_header("content-length", str(len(body)))
         self.send_header("connection", "close")
         self.end_headers()
         self.wfile.write(body)
 
+    def do_pad(self, method, path, q):
+        if path == "/pad" and method == "GET":  # the page itself holds nothing private
+            with open(PAD_HTML, "rb") as f:
+                return self.reply(200, f.read(), "text/html; charset=utf-8")
+        if path == "/pad/hello" and method == "GET":
+            r = pad_hello(q.get("pad", [""])[0], q.get("nonce", [""])[0])
+            return self.reply(200, r) if r else self.reply(404, "not here")
+        given = (self.headers.get("x-pad-key") or q.get("key", [""])[0]).encode()
+        name, pad = next(((n, p) for n, p in PD.get().items() if hmac.compare_digest(given, p["key"].encode())), (None, None))
+        with ST.lock:
+            cfg = ST.cfg
+        if not pad or not cfg:
+            return self.reply(401, "unauthorized")
+        rows = pad_buttons(name, pad, cfg)
+        bid = q.get("id", [""])[0]
+        b, logo = next((r for r in rows if r[0]["id"] == bid), (None, None))
+        if path == "/pad/state" and method == "GET":
+            t = time.localtime()
+            return self.reply(200, json.dumps({
+                "title": pad["title"], "mac": NAME, "time": [t.tm_hour, t.tm_min, t.tm_sec],
+                "buttons": [{**{k: x.get(k, "") for k in ("id", "label", "icon", "color")},
+                             **({"logo": lg["hash"], "kind": lg["kind"]} if lg else {})} for x, lg in rows]}), "application/json")
+        if path == "/pad/logo" and method == "GET" and logo:
+            return self.reply(200, logo["png"], "image/png", "private, max-age=31536000")
+        if path == "/pad/run" and method == "POST" and b:
+            return self.press(b, name)
+        self.reply(404, "not found")
+
+    def do_POST(self):
+        u = urllib.parse.urlparse(self.path)
+        if u.path.startswith("/pad/"):
+            return self.do_pad("POST", u.path, urllib.parse.parse_qs(u.query))
+        self.reply(404, "not found")
+
     def do_GET(self):
         u = urllib.parse.urlparse(self.path)
         q = urllib.parse.parse_qs(u.query)
+        if u.path == "/pad" or u.path.startswith("/pad/"):
+            return self.do_pad("GET", u.path, q)
         with ST.lock:
             cfg, key = ST.cfg, ST.key
         if not cfg or not key or not hmac.compare_digest(q.get("key", [""])[0], key):
@@ -164,7 +288,11 @@ class Handler(BaseHTTPRequestHandler):
         b = next((x for x in cfg["buttons"] if x["id"] == bid), None)
         if not b:
             return self.reply(404, "no such button")
-        log(f"run {bid} ({b['type']}) from {self.client_address[0]}")
+        self.press(b)
+
+    def press(self, b, pad=None):
+        bid = b["id"]
+        log(f"run {bid} ({b['type']}) from {pad or ''}{'@' if pad else ''}{self.client_address[0]}")
         result = {}
 
         def work():
@@ -186,6 +314,9 @@ def computer_name():
         return subprocess.run(["scutil", "--get", "ComputerName"], capture_output=True, text=True, timeout=5).stdout.strip() or socket.gethostname()
     except Exception:
         return socket.gethostname()
+
+
+NAME = computer_name()
 
 
 def is_host(cfg, name):
@@ -374,7 +505,7 @@ def register_loop():
                 log("this Mac runs the pad now")
                 standby = False
             if cfg:
-                update_logos(cfg["buttons"])
+                update_logos(cfg["buttons"] + [{**b, "id": f"{n}/{b['id']}"} for n, p in PD.get().items() for b in p["buttons"] or []])
                 body = {"name": cfg.get("name") or name, "ip": lan_ip(), "port": cfg.get("port", 8765),
                         "buttons": [{**{k: b.get(k, "") for k in ("id", "label", "icon", "color")},
                                      **({"logo": LOGOS[b["id"]]["hash"], "logo_kind": LOGOS[b["id"]]["kind"]} if b["id"] in LOGOS else {})}
@@ -403,17 +534,71 @@ def register_loop():
         for _ in range(60):  # pick up config edits within ~2 s
             time.sleep(2)
             try:
-                if os.path.getmtime(CONFIG) != ST.mtime:
+                if os.path.getmtime(CONFIG) != ST.mtime or (os.path.exists(PADS) and os.path.getmtime(PADS) != PD.mtime):
                     break
             except OSError:
                 pass
+
+
+# ---- rocket launches for the Space page
+# The free launch service allows 15 requests an hour per address and turns the Worker's shared
+# address away, so the Mac asks and passes the answer on.
+LL2 = "https://ll.thespacedevs.com/2.3.0/launches/upcoming/?limit=12&mode=normal"
+
+
+def launch_rows(j):
+    out = []
+    for r in j["results"]:
+        pad = r.get("pad") or {}
+        out.append({"id": r.get("id"), "name": r.get("name"), "net": r.get("net"), "webcast_live": bool(r.get("webcast_live")),
+                    "net_precision": {"abbrev": (r.get("net_precision") or {}).get("abbrev")}, "status": {"id": (r.get("status") or {}).get("id")},
+                    "rocket": {"configuration": {"name": ((r.get("rocket") or {}).get("configuration") or {}).get("name")}},
+                    "pad": {"latitude": pad.get("latitude"), "longitude": pad.get("longitude"), "location": {"name": (pad.get("location") or {}).get("name")}}})
+    return out
+
+
+def launch_wait(rows, now):
+    def near(r):
+        try:
+            t = calendar.timegm(time.strptime(r["net"], "%Y-%m-%dT%H:%M:%SZ"))
+        except (TypeError, ValueError):
+            return False
+        return abs(t - now) < 2400 and r["status"]["id"] not in (3, 4, 7)
+    return 300 if any(near(r) for r in rows) else 900
+
+
+def launch_loop():
+    said = None
+    while True:
+        wait = 900
+        try:
+            with ST.lock:
+                cfg, key = ST.cfg, ST.key
+            if cfg and is_host(cfg, NAME):
+                req = urllib.request.Request(LL2, headers={"user-agent": "space-dashboard/1.0"})
+                with urllib.request.urlopen(req, timeout=20) as r:
+                    rows = launch_rows(json.load(r))
+                up = urllib.request.Request(f"{cfg['worker'].rstrip('/')}/space/launches?key={urllib.parse.quote(key)}", data=json.dumps({"results": rows}).encode(),
+                                            headers={"content-type": "application/json", "user-agent": "du3210-launchpad/1"})
+                urllib.request.urlopen(up, timeout=15).read()
+                wait, now = launch_wait(rows, time.time()), "ok"
+            else:
+                now = "standby"
+        except Exception as e:
+            now = f"{type(e).__name__} {getattr(e, 'code', '')}".strip()
+        if now != said:
+            log("launches:", now)
+            said = now
+        time.sleep(wait)
 
 
 def main():
     if not ST.load():
         sys.exit(f"no config at {CONFIG} (copy buttons.example.json there)")
     threading.Thread(target=register_loop, daemon=True).start()
+    threading.Thread(target=launch_loop, daemon=True).start()
     port = ST.cfg.get("port", 8765)
+    threading.Thread(target=discovery, args=(port,), daemon=True).start()
     log(f"listening on :{port}")
     ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
 

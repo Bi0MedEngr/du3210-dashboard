@@ -10,6 +10,7 @@
 // touch_quiet (no tap positions in the log while set: the keyboard is up).
 #include <sys/wait.h>
 #include "ui_font.h"
+#include "glow.h"
 
 #ifndef WF_SAVED
 #define WF_SAVED "/etc/dash/wpa_saved.conf"
@@ -19,9 +20,6 @@
 static uint8_t *wcv, *wcv_prev;  // this frame, and the one on screen (to blit only what changed)
 
 typedef const uint8_t col_t[3];
-static col_t BG0 = {11, 17, 32}, CARD = {22, 35, 63}, EDGE = {34, 49, 80}, INK = {242, 246, 255},
-             SUB = {138, 160, 198}, FAINT = {90, 111, 149}, ACC = {74, 168, 255}, ACCDIM = {29, 58, 99},
-             BAD = {255, 90, 90}, OK = {76, 217, 123}, PRESS = {40, 62, 104};
 
 static int cv_alpha = 255, cv_clip_y = LH;  // global opacity and a bottom clip (the splash's horizon)
 static inline void cv_blend(int x, int y, const uint8_t *c, int a) {  // a: 0..255
@@ -43,7 +41,10 @@ static void cv_fill(int x0, int y0, int w, int h, const uint8_t *c) {
     for (int x = x0; x < x0 + w; x++) cv_blend(x, y, c, 255);
 }
 static int cov(double d) { return d <= -0.5 ? 255 : d >= 0.5 ? 0 : (int)((0.5 - d) * 255); }  // signed distance -> alpha
+static int max_r;  // the look's sharpest corners (skin.c); 0 = as asked
+static int corner(int r) { return max_r && r > max_r ? max_r : r; }
 static void cv_rrect_fill(int x0, int y0, int w, int h, double r, const uint8_t *c) {
+  if (max_r && r > max_r) r = max_r;
   for (int y = y0; y < y0 + h; y++)
     for (int x = x0; x < x0 + w; x++) {
       double px = x + 0.5, py = y + 0.5, cx = px < x0 + r ? x0 + r : px > x0 + w - r ? x0 + w - r : px,
@@ -52,7 +53,28 @@ static void cv_rrect_fill(int x0, int y0, int w, int h, double r, const uint8_t 
       cv_blend(x, y, c, cov(hypot(px - cx, py - cy) - r));
     }
 }
+// ---- a look that glows (glow.c does the pages)
+static int glows;  // skin.c
+static int bright(const uint8_t *c) { return c[0] > 96 || c[1] > 96 || c[2] > 96; }
+static inline int lift(const uint8_t *p, int a) {  // less where it is bright already, as in glow.c
+  int m = p[0] > p[1] ? p[0] : p[1], k = 256 - (m > p[2] ? m : p[2]) * 346 / 255;
+  return k <= 0 ? 0 : a * k >> 8;
+}
+static void cv_glow(int x, int y, const uint8_t *c, int a) {
+  if (x < 0 || y < 0 || x >= LW || y >= cv_clip_y || a <= 0) return;
+  uint8_t *p = wcv + ((size_t)y * LW + x) * 3;
+  a = lift(p, a * cv_alpha / 320);
+  for (int i = 0; i < 3; i++) { int v = p[i] + c[i] * a / 255; p[i] = v > 255 ? 255 : v; }
+}
+static int ring_glow(double d) { return d <= 0 || d >= 15 ? 0 : (int)((1 - d / 15) * (1 - d / 15) * 95); }  // d pixels outside a lit edge
 static void cv_rrect(int x, int y, int w, int h, int r, const uint8_t *fill, const uint8_t *edge, int ew) {
+  r = corner(r);
+  if (glows && edge && ew > 1 && bright(edge))
+    for (int j = -15; j < h + 15; j++)
+      for (int i = -15; i < w + 15; i++) {
+        double dx = i < 0 ? -i : i >= w ? i - w + 1 : 0, dy = j < 0 ? -j : j >= h ? j - h + 1 : 0;
+        if (dx > 0 || dy > 0) cv_glow(x + i, y + j, edge, ring_glow(dx > 0 && dy > 0 ? hypot(dx, dy) : dx + dy));
+      }
   if (edge && ew) cv_rrect_fill(x, y, w, h, r, edge), cv_rrect_fill(x + ew, y + ew, w - 2 * ew, h - 2 * ew, r - ew, fill);
   else cv_rrect_fill(x, y, w, h, r, fill);
 }
@@ -72,21 +94,45 @@ static void cv_disc(double cx, double cy, double r, const uint8_t *c) {
 }
 
 // ---- text
-typedef struct { const ui_face_t *d; uint8_t *a; int aw; } face_t;
+typedef struct { const ui_face_t *d; uint8_t *a; int aw; uint8_t *halo; int hw; } face_t;
 static face_t F_r20 = {&ui_r20_def}, F_r24 = {&ui_r24_def}, F_b24 = {&ui_b24_def}, F_b30 = {&ui_b30_def}, F_b40 = {&ui_b40_def}, F_b76 = {&ui_b76_def};
 static void face_load(face_t *f) {
   int w, h, c;
   f->a = stbi_load_from_memory(f->d->png, f->d->png_len, &w, &h, &c, 1);
-  f->aw = w;
+  f->aw = w, free(f->halo), f->halo = NULL;
   if (!f->a || h != f->d->h) logf_("ui font: decode failed"), free(f->a), f->a = NULL;
 }
-static int glyph_of(unsigned char ch) { return ch == 0x7f ? 95 : ch == 0x01 ? 96 : ch >= 32 && ch < 127 ? ch - 32 : '?' - 32; }
+static int all_caps, as_typed;  // the LCARS look speaks in capitals, except names and passwords (skin.c)
+static int glyph_of(unsigned char ch) {
+  if (all_caps && !as_typed && ch >= 'a' && ch <= 'z') ch -= 32;
+  return ch == 0x7f ? 95 : ch == 0x01 ? 96 : ch >= 32 && ch < 127 ? ch - 32 : '?' - 32;
+}
 static int text_w(const face_t *f, const char *s) {
   int w = 0;
   for (; *s; s++) w += f->d->g[glyph_of((unsigned char)*s)].adv;
   return w;
 }
+// In a look that glows every letter has a blurred copy, HALO wider on each side, in the same order.
+#define HALO 10
+static const uint8_t *halo_of(const face_t *cf) {
+  face_t *f = (face_t *)cf;
+  if (f->halo || !f->a) return f->halo;
+  int n = 97;
+  f->hw = f->d->g[n - 1].x + f->d->g[n - 1].w + n * 2 * HALO;
+  if (!(f->halo = malloc((size_t)f->hw * (f->d->h + 2 * HALO)))) return NULL;
+  for (int i = 0; i < n; i++) glow_halo(f->a + f->d->g[i].x, f->aw, f->d->g[i].w, f->d->h, HALO, f->halo + f->d->g[i].x + i * 2 * HALO, f->hw);
+  return f->halo;
+}
 static int text(const face_t *f, int x, int base, const char *s, const uint8_t *c) {  // returns the end x
+  const uint8_t *hl = glows && bright(c) ? halo_of(f) : NULL;
+  int hx = x;
+  for (const char *q = s; hl && *q; q++) {
+    int i = glyph_of((unsigned char)*q);
+    const ui_glyph_t *g = &f->d->g[i];
+    for (int y = 0; *q != ' ' && y < f->d->h + 2 * HALO; y++)
+      for (int k = 0; k < g->w + 2 * HALO; k++) cv_glow(hx + g->l + k - HALO, base - f->d->base + y - HALO, c, hl[(size_t)y * f->hw + g->x + i * 2 * HALO + k]);
+    hx += g->adv;
+  }
   for (; *s; s++) {
     const ui_glyph_t *g = &f->d->g[glyph_of((unsigned char)*s)];
     if (f->a && *s != ' ')
@@ -107,6 +153,7 @@ static void fit(const face_t *f, const char *s, int maxw, char *out, size_t n) {
   }
 }
 static void text_c(const face_t *f, int cx, int base, const char *s, const uint8_t *c) { text(f, cx - text_w(f, s) / 2, base, s, c); }
+#include "skin.c"
 
 // ---- Wi-Fi state (wf_mu guards everything the wpa thread touches)
 enum { WS_LIST, WS_KEYS, WS_JOIN, WS_DONE, WS_FAIL };
@@ -536,13 +583,15 @@ static int tgt(int x, int y, int w, int h, int id) {
 static void button(int x, int y, int w, int h, int id, const char *label, const face_t *f, int style) {  // style 0 card, 1 accent, 2 off
   if (!tgt(x, y, w, h, style == 2 ? T_NONE : id)) return;
   int pr = wf.press == id && style != 2;
+  if (skin->blocks) return skin_block(x, y, w, h, h / 2, pr ? 3 : style, 1, label, f);
+  if (skin->light) return win_button(x, y, w, h, pr, 0, style == 1, label, f, style == 2 ? WIN[3] : INK);
   cv_rrect(x, y, w, h, h / 2 < 18 ? h / 2 : 18, pr ? PRESS : style == 1 ? ACCDIM : CARD, style == 1 ? ACC : EDGE, style == 1 ? 2 : 1);
   text_c(f, x + w / 2, y + h / 2 + f->d->base * 7 / 20, label, style == 2 ? FAINT : style == 1 ? ACC : INK);
 }
 static void bars(int x, int y, int level, const uint8_t *c) {  // 4 bars, 34x26
   for (int i = 0; i < 4; i++) {
     int h = 8 + i * 6;
-    cv_rrect_fill(x + i * 9, y + 26 - h, 6, h, 2, i < level ? c : EDGE);
+    cv_rrect_fill(x + i * 9, y + 26 - h, 6, h, 2, i < level ? c : skin->light ? WIN[3] : EDGE);
   }
 }
 static void lock_icon(int x, int y, const uint8_t *c) {  // 18x24
@@ -559,14 +608,16 @@ static int content_x0(int online) { return online ? 244 : 44; }
 
 static void header(int online, const char *title) {
   if (!L_draw) return;
+  as_typed = 1;
   if (!online) text(&F_b30, 44, 56, title, INK);
   char s[120], f[120];
   if (*wf.cur) snprintf(s, sizeof s, "Connected to %s   %s", wf.cur, *wf.ip ? wf.ip : "no address yet");
-  else snprintf(s, sizeof s, "Not connected");
+  else snprintf(s, sizeof s, online ? "Checking..." : "Not connected");  // online: it has an address, the name is on its way
   fit(&F_r20, s, 700, f, sizeof f);
   int right = online ? 1470 : CX1, w = text_w(&F_r20, f);
-  cv_disc(right - w - 18, 47, 6, *wf.cur ? OK : BAD);
+  cv_disc(right - w - 18, 47, 6, *wf.cur ? OK : online ? FAINT : BAD);
   text(&F_r20, right - w, 54, f, SUB);
+  as_typed = 0;
 }
 
 static void layout_list(int online) {
@@ -606,16 +657,19 @@ static void layout_list(int online) {
     int id = n->sec == SEC_NO ? T_NONE : T_NET + i;
     if (!tgt(x, y, cw, rh, id)) continue;
     int pr = wf.press == T_NET + i;
-    cv_rrect(x, y, cw, rh, 18, pr ? PRESS : n->cur ? ACCDIM : CARD, n->cur ? ACC : EDGE, n->cur ? 2 : 1);
+    const uint8_t *off = skin->light ? WIN[3] : FAINT;
+    cv_rrect(x, y, cw, rh, 18, pr ? PRESS : n->cur ? ACCDIM : CARD, n->cur ? ACC : EDGE, n->cur || skin->light ? 2 : 1);
     char nm[40], f[40];
     ssid_show(n->ssid, n->len, nm, sizeof nm);
+    as_typed = 1;
     fit(&F_b24, nm, cw - 24 - 110, f, sizeof f);
-    text(&F_b24, x + 24, y + 42, f, n->sec == SEC_NO ? FAINT : INK);
+    text(&F_b24, x + 24, y + 42, f, n->sec == SEC_NO ? off : n->cur && !pr ? P_ON : INK);
+    as_typed = 0;
     const char *sub = n->cur ? "Connected" : n->sec == SEC_NO ? "Needs a company login or WEP: not supported" : n->saved ? "Saved" : n->sec == SEC_PSK ? "Password" : "Open";
-    text(&F_r20, x + 24, y + 72, sub, n->cur ? OK : n->saved ? ACC : FAINT);
+    text(&F_r20, x + 24, y + 72, sub, n->cur && !pr ? P_OK : n->cur ? OK : n->saved ? ACC : n->sec == SEC_NO ? off : FAINT);
     int lvl = n->sig >= -55 ? 4 : n->sig >= -65 ? 3 : n->sig >= -75 ? 2 : 1;
-    bars(x + cw - 58, y + 34, lvl, n->sec == SEC_NO ? FAINT : SUB);
-    if (n->sec != SEC_OPEN) lock_icon(x + cw - 88, y + 35, n->sec == SEC_NO ? FAINT : SUB);
+    bars(x + cw - 58, y + 34, lvl, n->sec == SEC_NO ? off : n->cur && !pr ? P_SUB : SUB);
+    if (n->sec != SEC_OPEN) lock_icon(x + cw - 88, y + 35, n->sec == SEC_NO ? off : n->cur && !pr ? P_SUB : SUB);
   }
   if (L_draw && !wf.nn && !wf.scanning) text(&F_r24, x0 + cw + gap + 24, gy + 56, "No networks found. Try Scan again.", SUB);
 }
@@ -625,6 +679,12 @@ typedef struct { const char *keys; int n; } krow_t;
 static void kb_key(int x, int y, int w, int h, int id, const char *label, const face_t *f, int on) {
   if (!tgt(x, y, w, h, id)) return;
   int pr = wf.press == id;
+  if (skin->blocks) {
+    as_typed = !label[1];  // a letter key shows what it types
+    skin_block(x, y, w, h, 24, pr ? 3 : on, id < T_KEY, label, f), as_typed = 0;
+    return;
+  }
+  if (skin->light) return win_button(x, y, w, h, pr || on, on, 0, label, f, INK);
   cv_rrect(x, y, w, h, 12, pr ? ACC : on ? ACCDIM : CARD, on ? ACC : EDGE, 1);
   text_c(f, x + w / 2, y + h / 2 + f->d->base * 7 / 20, label, pr ? BG0 : on ? ACC : INK);
 }
@@ -639,7 +699,8 @@ static void layout_keys(int online) {
   else snprintf(label, sizeof label, "Password for %s", nm);
   int fw = W - 200;
   if (tgt(x0, 84, fw, 76, T_NONE)) {
-    cv_rrect(x0, 84, fw, 76, 16, BG0, ACC, 2);
+    cv_rrect(x0, 84, fw, 76, 16, skin->light ? CARD : BG0, skin->light ? EDGE : ACC, 2);
+    as_typed = 1;
     text(&F_r20, x0 + 20, 110, label, SUB);
     const char *v = wf.field ? nm : wf.pass;
     size_t l = strlen(v);
@@ -654,6 +715,7 @@ static void layout_keys(int online) {
     while (*s && text_w(&F_b30, s) > fw - 60) s++;
     snprintf(f, sizeof f, "%s", s);
     int ex = text(&F_b30, x0 + 20, 146, f, INK);
+    as_typed = 0;
     cv_fill(ex + 3, 120, 3, 32, ACC);
   }
   if (!wf.field) button(CX1 - 188, 84, 188, 76, T_SHOW, wf.show ? "Hide" : "Show", &F_b24, 0);
@@ -686,6 +748,8 @@ static void layout_keys(int online) {
   int ready = wf.field ? wf.ssid_len > 0 : strlen(wf.pass) >= 8;
   if (tgt(KX(8.5), y, KW(1.5), kh, ready ? T_JOIN : T_NONE)) {
     int pr = wf.press == T_JOIN;
+    if (skin->blocks) return skin_block(KX(8.5), y, KW(1.5), kh, 24, pr ? 3 : ready ? 1 : 2, 0, wf.field ? "Next" : "Join", &F_b24);
+    if (skin->light) return win_button(KX(8.5), y, KW(1.5), kh, pr, 0, ready, wf.field ? "Next" : "Join", &F_b24, ready ? INK : WIN[3]);
     cv_rrect(KX(8.5), y, KW(1.5), kh, 12, pr ? ACC : ready ? ACCDIM : CARD, ready ? ACC : EDGE, ready ? 2 : 1);
     text_c(&F_b24, KX(8.5) + KW(1.5) / 2, y + kh / 2 + 9, wf.field ? "Next" : "Join", pr ? BG0 : ready ? ACC : FAINT);
   }
@@ -698,6 +762,7 @@ static void layout_msg(int online) {
   header(online, "Wi-Fi");
   char nm[40], t[96], f[96];
   ssid_show(wf.ssid, wf.ssid_len, nm, sizeof nm);
+  as_typed = 1;  // the network's name; buttons go back to capitals
   if (wf.mode == WS_JOIN) {
     int dots = (int)(now_s() * 2.5) % 4;
     snprintf(t, sizeof t, "Joining %s", nm);
@@ -708,6 +773,7 @@ static void layout_msg(int online) {
       for (int i = 0; i < 3; i++) cv_disc(cx + w / 2 - 6 + i * 16, 262, 5, i < dots ? ACC : EDGE);
       text_c(&F_r24, cx, 318, "This can take up to half a minute.", SUB);
     }
+    as_typed = 0;
     button(cx - 100, 380, 200, 64, T_JCANCEL, "Cancel", &F_b24, 0);
   } else if (wf.mode == WS_DONE) {
     snprintf(t, sizeof t, "Connected to %s", nm);
@@ -728,9 +794,11 @@ static void layout_msg(int online) {
       text_c(&F_b40, cx, 300, f, INK);
       text_c(&F_r24, cx, 344, wf.why, SUB);
     }
+    as_typed = 0;
     button(cx - 230, 400, 220, 64, T_RETRY, wf.sec == SEC_OPEN ? "Try again" : "Edit password", &F_b24, 1);
     button(cx + 10, 400, 220, 64, T_TOLIST, "All networks", &F_b24, 0);
   }
+  as_typed = 0;
 }
 
 // Splash before the first page: "Claude Nine". A cloud drifts in, an orange spark peeks

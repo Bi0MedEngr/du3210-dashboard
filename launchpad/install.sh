@@ -17,7 +17,7 @@ done
 [ -n "$PY" ] || { echo "no python3 with CA certificates (install the Xcode command line tools: xcode-select --install)"; exit 1; }
 echo "using $PY"
 mkdir -p "$APP" "$CFG"
-cp launchpad.py "$APP/"
+cp launchpad.py pad.html "$APP/"
 # A shared button file next to the repo (du3210/launchpad-config/buttons.json, e.g. in Dropbox)
 # is linked, so every Mac uses the same buttons; its "host" says which Mac runs the pad.
 SHARED="$(cd ../.. && pwd)/launchpad-config/buttons.json"

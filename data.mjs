@@ -231,3 +231,148 @@ export function buildLogs(body, ctx) {
   ].filter(Boolean).join("  ·  ") : "This mirror's software doesn't send logs yet (needs the v11 firmware).";
   return { status: st, device, touches, lines: lines.reverse() };
 }
+
+// ---- space weather (NOAA SWPC, all public; the Space page and /space.txt)
+const SWPC = "https://services.swpc.noaa.gov";
+export const SPACE_SUN = "https://sdo.gsfc.nasa.gov/assets/img/latest/latest_512_0193.jpg";
+export const SPACE_AURORA = `${SWPC}/json/ovation_aurora_latest.json`;
+const FLARE = { A: 1e-8, B: 1e-7, C: 1e-6, M: 1e-5, X: 1e-4 };
+// Each feed can fail on its own; what's missing is null.
+export async function getSpace(fetchImpl = fetch) {
+  const get = async (path, range, ttl = 60) => {
+    try {
+      const r = await fetchImpl(SWPC + path, { ...(range ? { headers: { range: `bytes=${range}` } } : { cf: { cacheTtl: ttl, cacheEverything: true } }), signal: AbortSignal.timeout(5000) });
+      if (!r.ok) return null;
+      // The big files are read in part (3 MB of wind, newest first): never pull a whole one by accident.
+      if (range && r.status !== 206) return await r.body.cancel(), null;
+      return range ? await r.text() : await r.json();
+    } catch {
+      return null;
+    }
+  };
+  const [speed, mag, wind, kp1m, kpf, flare, scales] = await Promise.all([
+    get("/products/summary/solar-wind-speed.json"), get("/products/summary/solar-wind-mag-field.json"),
+    get("/json/rtsw/rtsw_wind_1m.json", "0-8000"), get("/json/planetary_k_index_1m.json", "-600"),
+    get("/products/noaa-planetary-k-index-forecast.json", null, 600), get("/json/goes/primary/xray-flares-latest.json"), get("/products/noaa-scales.json", null, 600),
+  ]);
+  return buildSpace({ speed, mag, wind, kp1m, kpf, flare, scales });
+}
+export function buildSpace(f, now = new Date()) {
+  const num = (v) => (v === null || v === undefined || v === "" || !Number.isFinite(Number(v)) ? null : Number(v));
+  const first = (a) => (Array.isArray(a) && a.length ? a[0] : {});
+  // The newest reading of the satellite NOAA is using that has a density.
+  const act = (f.wind || "").split("}").find((r) => /"active": *true/.test(r) && /"proton_density": *[\d.]+/.test(r));
+  const pick = (k) => (act ? num((new RegExp(`"${k}": *([\\d.]+)`).exec(act) || [])[1]) : null);
+  const est = [...(f.kp1m || "").matchAll(/"estimated_kp": *([\d.]+)/g)].pop();
+  const series = (Array.isArray(f.kpf) ? f.kpf : []).map((k) => ({ t: Date.parse(k.time_tag + "Z"), kp: num(k.kp), past: k.observed === "observed" })).filter((k) => k.kp !== null && k.t);
+  const seen = series.filter((k) => k.t <= now), cls = String(first(f.flare).current_class || "");
+  const watch = ["1", "2", "3"].map((k) => f.scales && f.scales[k]).filter((d) => d && d.G && num(d.G.Scale) >= 1).map((d) => ({ g: num(d.G.Scale), date: d.DateStamp }));
+  return {
+    kp: est ? num(est[1]) : seen.length ? seen[seen.length - 1].kp : null,
+    bars: [...seen.slice(-8), ...series.filter((k) => k.t > now).slice(0, 16)].map((k) => ({ kp: k.kp, future: k.t > now })),
+    speed: num(first(f.speed).proton_speed) ?? pick("proton_speed"),
+    density: pick("proton_density"),
+    bz: num(first(f.mag).bz_gsm),
+    flare: /^[ABCMX]\d/.test(cls) ? cls : null,
+    xray: /^[ABCMX]\d/.test(cls) ? FLARE[cls[0]] * parseFloat(cls.slice(1)) : null,
+    watch: watch.sort((a, b) => b.g - a.g)[0] || null,
+  };
+}
+// For the mirror's 3D scene (client space.c): only the lines we have.
+export function spaceText(s) {
+  return (s.speed !== null ? `wind ${s.speed} ${s.density ?? 5} ${s.bz ?? 0}\n` : "") + (s.kp !== null ? `kp ${s.kp}\n` : "") + (s.xray !== null ? `xray ${s.xray.toExponential(2)}\n` : "") || "none\n";
+}
+
+// ---- the rest of the Space page: launches, the space station, eclipses, meteor showers. All of it
+// goes to the mirror as lines of "|"-separated fields (/space/sky.txt); it draws and counts down itself.
+const LL2 = "https://ll.thespacedevs.com/2.3.0/launches/upcoming/?limit=12&mode=normal";  // free: 15 requests an hour
+const TLE = "https://celestrak.org/NORAD/elements/gp.php?CATNR=25544&FORMAT=TLE";
+const RLL = "https://fdo.rocketlaunch.live/json/launches/next/5", TLE2 = "https://api.wheretheiss.at/v1/satellites/25544/tles";
+const UA = { "user-agent": "space-dashboard/1.0" };
+// Both free services count requests by address, and Cloudflare's addresses are shared: each has a second source.
+async function ask(url, fetchImpl) {
+  try {
+    const r = await fetchImpl(url, { headers: UA, signal: AbortSignal.timeout(8000) });
+    if (r.ok) return await r.text();
+    await r.body?.cancel();
+    console.log(`${new URL(url).host}: ${r.status}`);
+  } catch (e) {
+    console.log(`${new URL(url).host}: ${e.name}`);
+  }
+  return null;
+}
+const parsed = (t) => { try { return JSON.parse(t); } catch { return null; } };
+export async function fetchLaunches(fetchImpl = fetch) {  // null = no answer
+  const j = parsed(await ask(LL2, fetchImpl));
+  return Array.isArray(j?.results) ? launchRows(j) : null;
+}
+export async function fetchLaunches2(fetchImpl = fetch) {
+  const j = parsed(await ask(RLL, fetchImpl));
+  return Array.isArray(j?.result) ? launchRows2(j) : null;
+}
+export async function fetchStation(fetchImpl = fetch) {  // the station's orbit: [line 1, line 2]
+  const two = (t) => { const l = String(t || "").split(/\r?\n/).filter((x) => /^[12] 25544/.test(x)).map((x) => x.trimEnd()); return l.length === 2 && l[0].length === 69 && l[1].length === 69 ? l : null; };
+  const j = parsed(await ask(TLE2, fetchImpl));
+  return two(`${j?.line1}\n${j?.line2}`) || two(await ask(TLE, fetchImpl));  // CelesTrak doesn't answer Cloudflare
+}
+// The mirror's fonts are plain ASCII.
+const LETTERS = { ø: "o", Ø: "O", æ: "ae", ł: "l", ß: "ss", ð: "d" };
+const plain = (t, max = 60) => String(t ?? "").replace(/[øØæłßð]/g, (c) => LETTERS[c]).normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[\u2018\u2019]/g, "'").replace(/[\u201c\u201d]/g, '"').replace(/[\u2013\u2014]/g, "-").replace(/[^ -~]/g, "").replace(/\|/g, "/").trim().slice(0, max);
+const STATE = { AK: "Alaska", CA: "California", FL: "Florida", TX: "Texas", VA: "Virginia" };
+export function launchSite(name) {
+  const p = plain(name, 120).split(",").map((x) => x.trim()), last = p[p.length - 1];
+  if (last === "USA" && p.length > 2) return `${p[0].replace(/ (SFB|SFS|AFS|AFB)$/, "").replace(/^SpaceX /, "").replace("Kennedy Space Center", "Kennedy").replace("Wallops Flight Facility", "Wallops Island")}, ${STATE[p[p.length - 2]] || p[p.length - 2]}`;
+  const land = { "People's Republic of China": "China", "Russian Federation": "Russia", "Republic of Kazakhstan": "Kazakhstan", "French Guiana": "French Guiana" }[last] || last;
+  if (last === "French Guiana") return "Kourou, French Guiana";
+  const town = (/Mahia/.test(name) ? "Mahia" : p[0]).replace(/ (Satellite Launch Center|Space Launch Site|Space Launch Center|Space Cent(er|re)|Cosmodrome|Spaceport)$/, "");
+  return p.length > 1 && town !== land ? `${town}, ${land}` : town;
+}
+const LAUNCH_STATE = { 1: "Go", 2: "Date not set", 3: "Launched", 4: "Failed", 5: "On hold", 6: "In flight", 7: "Partly failed", 8: "Not confirmed", 9: "Launched" };
+export function launchRows(j) {
+  return (Array.isArray(j?.results) ? j.results : []).map((l) => {
+    const [first, ...rest] = String(l.name || "").split(" | "), mission = rest.join(" ").replace(/^Unknown Payload$/i, "Payload not announced");
+    return { id: String(l.id || "").replace(/[^0-9a-z]/g, "").slice(0, 8), t: Math.floor(Date.parse(l.net) / 1000), prec: l.net_precision?.abbrev || "MIN", state: LAUNCH_STATE[l.status?.id] || "", done: [3, 4, 7, 9].includes(l.status?.id), fly: l.status?.id === 6,
+      live: !!l.webcast_live, rocket: plain(l.rocket?.configuration?.name || first, 28), mission: plain(mission, 60), site: launchSite(l.pad?.location?.name || ""), lat: Number(l.pad?.latitude), lon: Number(l.pad?.longitude) };
+  }).filter((l) => l.t && l.id && Number.isFinite(l.lat) && Number.isFinite(l.lon));
+}
+// RocketLaunch.live has no coordinates and no word on go / no go.
+const SITES = [[/Canaveral/, 28.49, -80.57], [/Kennedy/, 28.6, -80.62], [/Vandenberg/, 34.63, -120.61], [/Starbase|Boca Chica/, 25.997, -97.155], [/Wallops|Mid-Atlantic/, 37.84, -75.48], [/Kodiak|Pacific Spaceport/, 57.44, -152.34],
+  [/Mahia/, -39.26, 177.86], [/Guiana|Kourou/, 5.24, -52.77], [/Baikonur/, 45.96, 63.31], [/Plesetsk/, 62.93, 40.58], [/Vostochny/, 51.88, 128.33], [/Jiuquan/, 40.96, 100.29], [/Xichang/, 28.25, 102.03], [/Taiyuan/, 38.85, 111.61],
+  [/Wenchang|Hainan/, 19.61, 110.95], [/Haiyang|Yellow Sea/, 36.7, 121.2], [/Satish|Sriharikota/, 13.73, 80.23], [/Tanegashima/, 30.4, 130.97], [/Uchinoura/, 31.25, 131.08], [/Kii/, 33.54, 135.89], [/Naro/, 34.43, 127.54], [/Semnan/, 35.23, 53.92], [/Shahroud/, 36.2, 55.33], [/Palmachim/, 31.88, 34.68], [/And[o\u00f8]ya/, 69.29, 16.02], [/Esrange/, 67.89, 21.1], [/Saxa/, 60.82, -0.76], [/Bowen/, -19.96, 148.11]];
+export function launchRows2(j) {
+  return j.result.map((l) => {
+    const p = l.pad?.location || {}, at = SITES.find(([re]) => re.test(p.name || "")), exact = l.t0 || l.win_open;
+    const mission = l.missions?.[0]?.name || l.name || "", rocket = l.vehicle?.name || "";
+    return { id: `r${l.id}`, t: exact ? Math.floor(Date.parse(exact) / 1000) : Number(l.sort_date), prec: exact ? "MIN" : l.est_date?.day || /\d$/.test(l.date_str || "") ? "DAY" : "M", state: "", done: [0, 1, 2].includes(l.result), fly: false, live: false,
+      rocket: /^Unconfirmed|^$|^TBD$/.test(rocket) ? "Rocket not announced" : plain(rocket, 28), mission: /^TBD$|^$/.test(mission) ? "Payload not announced" : plain(mission, 60),
+      site: launchSite(p.state ? `${p.name}, ${p.state}, USA` : `${p.name}, ${p.country}`), lat: at?.[1], lon: at?.[2] };
+  }).filter((l) => l.t && l.lat != null);
+}
+export function when(t, tz, now = Date.now(), prec = "MIN") {  // "Today 7:45 PM", "Thu around 8 AM", "Jan 4", "January"
+  const d = new Date(t * 1000), f = (o, x = d) => new Intl.DateTimeFormat("en-US", { timeZone: tz, ...o }).format(x).replace(/\u202f/g, " ");
+  if (!["SEC", "MIN", "HR", "DAY"].includes(prec)) return f({ month: "long", timeZone: "UTC" });
+  const key = (x) => f({ year: "numeric", month: "2-digit", day: "2-digit" }, new Date(x)), ms = t * 1000;
+  const day = key(ms) === key(now) ? "Today" : key(ms) === key(now + 864e5) ? "Tomorrow" : key(ms) === key(now - 864e5) ? "Yesterday" : Math.abs(ms - now) < 6 * 864e5 ? f({ weekday: "short" }) : f({ month: "short", day: "numeric" });
+  return prec === "DAY" ? day : prec === "HR" ? `${day} around ${f({ hour: "numeric" })}` : `${day} ${f({ hour: "numeric", minute: "2-digit" })}`;
+}
+const zoneMin = (t, tz) => {  // minutes east of UTC at that moment
+  const p = Object.fromEntries(new Intl.DateTimeFormat("en-US", { timeZone: tz, hourCycle: "h23", year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "numeric" }).formatToParts(new Date(t * 1000)).map((x) => [x.type, Number(x.value)]));
+  return Math.round((Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute) - Math.floor(t / 60) * 6e4) / 6e4);
+};
+function clocksChange(s, tz) {  // [when, minutes east of UTC from then on], if it is within 45 days
+  let a = s, b = s + 45 * 86400;
+  const z = zoneMin(b, tz), old = zoneMin(a, tz);
+  if (z === old) return null;
+  while (b - a > 60) { const m = (a + b) / 2; if (zoneMin(m, tz) === old) a = m; else b = m; }
+  return [Math.round(b / 900) * 900, z];
+}
+export function skyText({ launches, station, eclipses, showers }, cfg, now = Date.now()) {
+  const s = now / 1000, line = (...a) => a.join("|") + "\n";
+  const go = (launches || []).filter((l) => (l.done ? s - l.t < 5400 : s - l.t < 6 * 3600 || l.fly)).sort((a, b) => a.t - b.t).slice(0, 5);
+  const clocks = clocksChange(s, cfg.tz);
+  return line("place", plain(cfg.place.split(",")[0], 20), cfg.lat, cfg.lon) + (clocks ? line("clocks", ...clocks) : "") + (station ? line("iss", ...station) : "") +
+    (launches ? line("launches", go.length) : "") +
+    go.map((l) => line("launch", l.id, l.t, ["SEC", "MIN"].includes(l.prec) ? 1 : 0, l.done ? 2 : l.fly ? 1 : 0, l.live && !l.done ? "Live video is on" : l.state, l.rocket, l.mission, l.site, l.lat.toFixed(3), l.lon.toFixed(3), when(l.t, cfg.tz, now, l.prec))).join("") +
+    showers.filter((r) => r.t > s - 36 * 3600).slice(0, 5).map((r) => line("shower", r.name, r.t, r.from <= s ? 1 : 0, r.zhr, r.ra, r.dec, r.v, r.moon, r.sky, when(r.t, cfg.tz, now, "DAY"))).join("") +
+    eclipses.filter((e) => e.t > s - 4 * 3600).slice(0, 5).map((e) => line("eclipse", e.sun ? 1 : 0, e.kind, e.t, zoneMin(e.t, cfg.tz), ...e.x, ...e.y, e.pen, e.umb, e.name, e.day, e.see, e.seen ? 1 : 0)).join("");
+}

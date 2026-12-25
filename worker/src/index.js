@@ -26,9 +26,32 @@ import gothicR from "../../fonts/UnifrakturMaguntia-Regular.ttf";
 import gothicB from "../../fonts/UnifrakturMaguntia-Bold.ttf";
 import neonR from "../../fonts/Monoton-Regular.ttf";
 import neonB from "../../fonts/Monoton-Bold.ttf";
-import { renderSVG, ALL_PAGES, FONTS, tapTargets, RADAR, radarLabelsSVG, LIST, LIST_COLORS, listTileSVG, trackRows, playlistTileRows, NP, NP_COLORS, digitCells, digitsSVG, launchTiles, LAUNCH_MAX, LAUNCH, LAUNCH_ICON_IDS, LOGBOX, glyphSheetSVG, LOG_COLORS, logLinesTxt, STRIP_PAGES, stripTargets, usageText } from "../../dashboard.mjs";
-import { resolveConfig, getWeather, buildData, SAMPLE, buildClaude, buildLogs, radarCapsUrl, radarFrameUrl, radarTimes, radarLabel, RADAR_TIME } from "../../data.mjs";
+import lcarsR from "../../fonts/Antonio-Regular.ttf";
+import lcarsB from "../../fonts/Antonio-Bold.ttf";
+import tronR from "../../fonts/Oxanium-Regular.ttf";
+import tronB from "../../fonts/Oxanium-Bold.ttf";
+import terminalR from "../../fonts/DashTerminal-Regular.ttf";
+import jerseyR from "../../fonts/Jersey10-Regular.ttf";
+import win93 from "../../fonts/Dash93.ttc";
+import { rasterize, skips, RASTER } from "../../raster.mjs";
+import { renderSVG, ALL_PAGES, FONTS, LOOKS, fontListSVG, tapTargets, RADAR, radarLabelsSVG, LIST, LIST_COLORS, VIZ, KNOB, listTileSVG, trackRows, playlistTileRows, NP, NP_COLORS, digitCells, digitsSVG, launchTiles, LAUNCH_MAX, LAUNCH, LAUNCH_ICON_IDS, logBox, glyphSheetSVG, LOG_COLORS, logLinesTxt, STRIP_PAGES, stripTargets, usageText } from "../../dashboard.mjs";
+import { fetchLaunches, fetchLaunches2, launchRows, fetchStation, skyText, getSpace, spaceText, SPACE_SUN, SPACE_AURORA, resolveConfig, getWeather, buildData, SAMPLE, buildClaude, buildLogs, radarCapsUrl, radarFrameUrl, radarTimes, radarLabel, RADAR_TIME } from "../../data.mjs";
 import radarBasePng from "../assets/radar_base.png";
+import radarWin31Png from "../assets/radar_base_win31.png";
+import earthDay from "../assets/earth_day.jpg";
+import earthNight from "../assets/earth_night.jpg";
+import moon from "../assets/moon.jpg";
+import moonRelief from "../assets/relief.jpg";
+import places from "../assets/places.png";
+import placeNames from "../assets/places.txt";
+import standardPic from "../assets/look_standard.png";
+import lcarsPic from "../assets/look_lcars.png";
+import tronPic from "../assets/look_tron.png";
+import pipboyPic from "../assets/look_pipboy.png";
+import winampPic from "../assets/look_winamp.png";
+import win31Pic from "../assets/look_win31.png";
+import cyberPic from "../assets/look_cyber.png";
+import { ECLIPSES, SHOWERS } from "../../space_sky.mjs";
 import RADAR_AREA from "../assets/radar_area.json";
 import { spotifyRoute, nowPlaying, playingList, listTracks, playlistRows, playlistsList, playerState, npLine } from "./spotify.js";
 
@@ -37,13 +60,21 @@ const FONT_FILES = {
   dejavu: [dejavuR, dejavuB], inter: [interR, interB], nunito: [nunitoR, nunitoB],
   barlow: [barlowR, barlowB], rajdhani: [rajdhaniR, rajdhaniB], mono: [monoR, monoB],
   comic: [comicR, comicB], fancy: [fancyR, fancyB], blobs: [blobsR, blobsB], creepy: [creepyR, creepyB],
-  arcade: [arcadeR, arcadeB], gothic: [gothicR, gothicB], neon: [neonR, neonB],
+  arcade: [arcadeR, arcadeB], gothic: [gothicR, gothicB], neon: [neonR, neonB], lcars: [lcarsR, lcarsB], tron: [tronR, tronB],
+  pipboy: [terminalR], winamp: [jerseyR], win31: [win93], cyber: [rajdhaniR, rajdhaniB],
 };
 const fontBufs = (ids) => [...new Set(["dejavu", ...ids])].flatMap((id) => FONT_FILES[id].map((b) => new Uint8Array(b)));
-const fontParam = (url) => (FONT_FILES[url.searchParams.get("font")] ? url.searchParams.get("font") : FONTS[0].id);
+const baseFont = (url) => (FONT_FILES[url.searchParams.get("font")] ? url.searchParams.get("font") : FONTS[0].id);
+// What to draw in: a skin counts unless a font was picked after it (older clients only set fonts).
+const fontParam = (url) => {
+  const q = url.search, skin = url.searchParams.get("skin");
+  return LOOKS.some((l) => l.id === skin && FONT_FILES[skin]) && q.lastIndexOf("skin=") > q.lastIndexOf("font=") ? skin : baseFont(url);
+};
 
 let wasmReady;
-let radarBaseHref;  // data: URL of the basemap, built once per isolate
+const radarBaseOf = (font) => (font === "win31" ? radarWin31Png : radarBasePng);
+const radarBaseHref = {};  // data: URL of the basemap by look, built once per isolate
+let lookPics;  // the same for the small pictures on Settings (tools/look_pictures.mjs)
 
 async function radarFrameTimes() {
   try {
@@ -56,14 +87,16 @@ async function radarFrameTimes() {
 
 const fetchRadarFrame = (t) => fetch(radarFrameUrl(RADAR_AREA, t), { cf: { cacheTtl: 86400, cacheEverything: true } });
 
-async function renderPng(svg, fontIds = ["dejavu"]) {
+async function renderPng(svg, fontIds = ["dejavu"], { alpha = false, dark = alpha } = {}) {  // dark: the mirror adds the look's glow
   await ensureWasm();
-  const img = new Resvg(svg, { font: { fontBuffers: fontBufs(fontIds), defaultFontFamily: "DejaVu Sans", loadSystemFonts: false } }).render();
-  return encodePng(img.width, img.height, img.pixels);
+  const font = { fontBuffers: fontBufs(fontIds), defaultFontFamily: "DejaVu Sans", loadSystemFonts: false };
+  const img = rasterize(svg, fontIds[0], (s, o) => new Resvg(s, { ...o, font }).render(), dark);  // fontIds[0]: the look
+  return encodePng(img.width, img.height, img.pixels, alpha, dark && !alpha ? skips(svg, fontIds[0]) : "");
 }
 
 // resvg's own PNG encoder (in wasm) took about half of every render's CPU time. The pages
 // are opaque, so write 8-bit RGB, unfiltered, and let the runtime's native deflate do the rest.
+// alpha: RGBA, for the few pictures the device lays over a page.
 const CRC = new Int32Array(256).map((_, n) => {
   let c = n;
   for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
@@ -73,14 +106,20 @@ function crc32(b, c = -1) {
   for (let i = 0; i < b.length; i++) c = CRC[(c ^ b[i]) & 255] ^ (c >>> 8);
   return c;
 }
-async function encodePng(w, h, rgba) {
-  const row = w * 3 + 1, raw = new Uint8Array(row * h);  // each row: filter 0, then RGB
-  for (let y = 0, s = 0; y < h; y++)
-    for (let x = 0, j = y * row + 1; x < w; x++, s += 4, j += 3) raw[j] = rgba[s], raw[j + 1] = rgba[s + 1], raw[j + 2] = rgba[s + 2];
+async function encodePng(w, h, rgba, alpha, note) {
+  const px = alpha ? 4 : 3, row = w * px + 1, raw = new Uint8Array(row * h);  // each row: filter 0, then the pixels
+  for (let y = 0, s = 0; y < h; y++) {
+    let j = y * row + 1;
+    if (!alpha) for (let x = 0; x < w; x++, s += 4, j += 3) raw[j] = rgba[s], raw[j + 1] = rgba[s + 1], raw[j + 2] = rgba[s + 2];
+    else for (let x = 0; x < w; x++, s += 4, j += 4) {  // resvg's colors come multiplied by their alpha
+      const a = raw[j + 3] = rgba[s + 3];
+      for (let c = 0; a && c < 3; c++) raw[j + c] = Math.min(255, Math.round(rgba[s + c] * 255 / a));
+    }
+  }
   const z = new Uint8Array(await new Response(new Blob([raw]).stream().pipeThrough(new CompressionStream("deflate"))).arrayBuffer());
   const ihdr = new Uint8Array(13), dv = new DataView(ihdr.buffer);
-  dv.setUint32(0, w), dv.setUint32(4, h), ihdr.set([8, 2, 0, 0, 0], 8);
-  const chunks = [["IHDR", ihdr], ["IDAT", z], ["IEND", new Uint8Array(0)]];
+  dv.setUint32(0, w), dv.setUint32(4, h), ihdr.set([8, alpha ? 6 : 2, 0, 0, 0], 8);
+  const chunks = [["IHDR", ihdr], ...(note ? [["tEXt", new TextEncoder().encode(`raw\0${note}`)]] : []), ["IDAT", z], ["IEND", new Uint8Array(0)]];
   const out = new Uint8Array(8 + chunks.reduce((n, [, d]) => n + 12 + d.length, 0));
   out.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
   let o = 8;
@@ -105,6 +144,10 @@ async function contentTag(s) {
 // same as one this isolate drew is served from memory, and a client that sends the page's
 // ETag back (If-None-Match) gets a 304 and no render at all. workers.dev has no Cache API.
 const RENDERED = new Map();
+// Sent with every page and with /layout.txt: when a page's tag differs from its layout's, the
+// device loads the tap regions again before it shows the page (client layout_check).
+let layoutTag;
+const layoutHeader = async () => ({ "x-layout": (layoutTag ||= (await contentTag(tapTargets(99))).slice(0, 16)) });
 function ensureWasm() {
   if (!wasmReady) wasmReady = initWasm(resvgWasm);
   return wasmReady;
@@ -230,11 +273,83 @@ async function cachedWeather(cfg) {
   return wx;
 }
 
+// Space weather: a copy per isolate for a minute. A failed load keeps the old one for up to an hour.
+const SPACE_WX = { at: 0, s: null };
+async function cachedSpace() {
+  if (SPACE_WX.s && Date.now() - SPACE_WX.at < 60000) return SPACE_WX.s;
+  const s = await getSpace();
+  if (s.kp === null && s.speed === null && Date.now() - SPACE_WX.at < 3600000 && SPACE_WX.s) return SPACE_WX.s;
+  SPACE_WX.at = Date.now(), SPACE_WX.s = s;
+  return s;
+}
+// Launches and the station's orbit, from free services that allow a few requests an hour: kept in KV
+// (every isolate shares them), and an old copy is better than none. Launches are read more often
+// around a launch.
+async function cachedSky(env, ctx) {
+  const now = Date.now(), old = (env.DASH_KV && (await env.DASH_KV.get("space:sky", "json").catch(() => null))) || {};
+  const soon = (old.launches || []).some((l) => !l.done && Math.abs(l.t * 1000 - now) < 2400e3), ageL = now - (old.atL || 0);
+  const mac = now - (old.macAt || 0) < 25 * 6e4;  // the Mac helper keeps the launches current (macLaunches)
+  const dueL = !mac && now - (old.triedL || 0) > (soon || old.backup || !old.atL ? 300e3 : 900e3), dueS = now - (old.triedS || 0) > (old.station ? 6 * 36e5 : 300e3);
+  if (!dueL && !dueS) return old;
+  const next = { ...old };
+  await Promise.all([
+    dueL && (async () => {
+      next.triedL = now;
+      let l = await fetchLaunches();
+      if (l) next.backup = false;
+      else if (ageL > 1500e3 && (l = await fetchLaunches2())) next.backup = true;
+      if (l) next.launches = l, next.atL = now;
+    })(),
+    dueS && (async () => {
+      const s = await fetchStation();
+      next.triedS = now;
+      if (s) next.station = s, next.atS = now;
+    })(),
+  ]);
+  if (env.DASH_KV) ctx.waitUntil(env.DASH_KV.put("space:sky", JSON.stringify(next)).catch(() => {}));
+  return next;
+}
+async function macLaunches(request, url, env) {
+  const text = (b, status = 200) => new Response(b + "\n", { status, headers: { "content-type": "text/plain" } });
+  if (request.method !== "POST") return text("POST only", 405);
+  if (!env.DASH_KEY || !keyOk(url, env)) return text("unauthorized", 401);
+  let l;
+  try { l = launchRows(await request.json()).slice(0, 12); } catch { return text("bad json", 400); }
+  if (!l.length) return text("no launches", 400);
+  const now = Date.now(), old = (await env.DASH_KV.get("space:sky", "json").catch(() => null)) || {};
+  await env.DASH_KV.put("space:sky", JSON.stringify({ ...old, launches: l, atL: now, macAt: now, backup: false }));
+  return text("ok");
+}
+// The mirror's 3D scene (client space.c). The Sun's picture and the aurora grid pass straight
+// through: parsing 900 KB of JSON here would eat the CPU limit, so the mirror does it.
+async function spaceRoute(url, env, ctx) {
+  const jpg = (b) => new Response(b, { headers: { "content-type": "image/jpeg", "cache-control": "public, max-age=86400" } });
+  if (url.pathname === "/space.txt") return new Response(spaceText(await cachedSpace()), { headers: { "content-type": "text/plain", "cache-control": "no-store" } });
+  if (url.pathname === "/space/sky.txt") {
+    const k = await cachedSky(env, ctx), fresh = k.atL && Date.now() - k.atL < 12 * 36e5;
+    return new Response(skyText({ launches: fresh ? k.launches : null, station: k.station, eclipses: ECLIPSES, showers: SHOWERS }, resolveConfig(url.search)), { headers: { "content-type": "text/plain", "cache-control": "no-store" } });
+  }
+  if (url.pathname === "/space/places.png") return pngResponse(places, 86400);
+  if (url.pathname === "/space/places.txt") return new Response(placeNames, { headers: { "content-type": "text/plain", "cache-control": "public, max-age=86400" } });
+  if (url.pathname === "/space/moon.jpg") return jpg(moon);
+  if (url.pathname === "/space/relief.jpg") return jpg(moonRelief);
+  if (url.pathname === "/space/day.jpg") return jpg(earthDay);
+  if (url.pathname === "/space/night.jpg") return jpg(earthNight);
+  const src = { "/space/sun.jpg": [SPACE_SUN, 600, "image/jpeg"], "/space/aurora": [SPACE_AURORA, 300, "application/json"] }[url.pathname];
+  if (!src) return new Response("not found\n", { status: 404 });
+  try {
+    const r = await fetch(src[0], { cf: { cacheTtl: src[1], cacheEverything: true }, signal: AbortSignal.timeout(15000) });
+    return new Response(r.body, { status: r.ok ? 200 : 502, headers: { "content-type": src[2], "cache-control": "no-store" } });
+  } catch {
+    return new Response("no answer\n", { status: 502 });
+  }
+}
+
 // What's playing is private: like the Claude data, only with the key (when one is set).
-async function musicData(env, authed) {
+async function musicData(env, authed, art = true) {
   try {
     const m = authed ? await nowPlaying(env) : { linked: false };
-    if (m.artUrl) {
+    if (m.artUrl && art) {
       const r = await fetch(m.artUrl, { cf: { cacheTtl: 86400, cacheEverything: true } });
       if (r.ok) m.artHref = `data:${r.headers.get("content-type") || "image/jpeg"};base64,${b64(new Uint8Array(await r.arrayBuffer()))}`;
     }
@@ -266,7 +381,7 @@ export default {
       if (v >= 9) body += `! tz ${tzMinutes(resolveConfig(url.search).tz)}\n`;  // the mirror's clock (screensaver)
       if (v >= 5 && keyOk(url, env)) body += launchLayout(await launchConfig(env));
       if (v >= 7 && keyOk(url, env)) body += stripLayout(body, v);
-      return new Response(body, { headers: { "content-type": "text/plain", "cache-control": "no-store" } });
+      return new Response(body, { headers: { "content-type": "text/plain", "cache-control": "no-store", ...await layoutHeader() } });
     }
     if (url.pathname === "/usage.txt") {  // the screensaver's Claude bars (client saver.c)
       if (!keyOk(url, env)) return new Response("unauthorized\n", { status: 401 });
@@ -277,18 +392,20 @@ export default {
 
     if (url.pathname.startsWith("/spotify/")) return spotifyRoute(url, env, keyOk(url, env), ctx);
     if (url.pathname.startsWith("/music/")) return musicRoute(url, env, ctx);
+    if (url.pathname === "/space/launches") return macLaunches(request, url, env);
+    if (url.pathname.startsWith("/space")) return spaceRoute(url, env, ctx);
     const cfg = resolveConfig(url.search);
-    const font = fontParam(url);
+    const font = fontParam(url), vizDraws = url.searchParams.get("viz") === "1";
     // Device radar animation (see client radar_fetch): geometry, basemap, frame list.
     if (url.pathname === "/radar.txt") {
       const times = await radarFrameTimes();
       const labels = times.map((t) => radarLabel(t, cfg.tz));
-      const body = `${RADAR.dx} ${RADAR.dy} ${RADAR.dw} ${RADAR.dh} ${RADAR.r}\nbase /radar/base.png\n` +
+      const body = `${RADAR.dx} ${RADAR.dy} ${RADAR.dw} ${RADAR.dh} ${RASTER[font] === "vga" ? 0 : RADAR.r}\nbase /radar/base.png${font === "win31" ? "?skin=win31" : ""}\n` +
         (times.length ? `labels /radar/labels.png?font=${font}&l=${labels.map(encodeURIComponent).join(",")}\n` : "") +
         times.map((t) => `frame /radar/f?t=${t}\n`).join("");
       return new Response(body, { headers: { "content-type": "text/plain", "cache-control": "no-store" } });
     }
-    if (url.pathname === "/radar/base.png") return pngResponse(radarBasePng, 86400);
+    if (url.pathname === "/radar/base.png") return pngResponse(radarBaseOf(font), 86400);
     if (url.pathname === "/radar/f") {
       const t = url.searchParams.get("t") || "";
       if (!RADAR_TIME.test(t)) return new Response("bad time\n", { status: 400 });
@@ -300,25 +417,32 @@ export default {
       if (!labels.length) return new Response("no labels\n", { status: 400 });
       const key = `labels|${font}|${labels.join(",")}`;
       const hit = RENDERED.get(key);
-      const png = hit ? hit.png : await renderPng(radarLabelsSVG(labels, font), [font]);
+      const png = hit ? hit.png : await renderPng(radarLabelsSVG(labels, font), [font], { alpha: true });
       if (!hit) RENDERED.set(key, { at: Date.now(), png });
       return pngResponse(png, 3600);
     }
 
     // Logs page, scrolled on the device: its glyph sheet, and the log as lines.
     if (url.pathname === "/logs/glyphs.png") {
-      const hit = RENDERED.get("glyphs");
-      const png = hit ? hit.png : await renderPng(glyphSheetSVG(), ["mono"]);
-      if (!hit) RENDERED.set("glyphs", { at: Date.now(), png });
+      const own = RASTER[font] === "vga", key = own ? `glyphs|${font}` : "glyphs", hit = RENDERED.get(key);
+      const png = hit ? hit.png : await renderPng(glyphSheetSVG(font), own ? [font] : ["mono"]);
+      if (!hit) RENDERED.set(key, { at: Date.now(), png });
       return pngResponse(png, 86400);
     }
     if (url.pathname === "/logs.txt") {
       if (!keyOk(url, env)) return new Response("unauthorized\n", { status: 401 });
       const body = request.method === "POST" ? (await request.text()).slice(-24576) : "";
-      const L = LOGBOX, hex = (c) => c.replace("#", "");
+      const L = logBox(font), hex = (c) => c.replace("#", "");
       const logs = buildLogs(body, { tz: cfg.tz });
-      const head = `box ${L.x} ${L.y} ${L.w} ${L.h} ${L.rowh}\nglyphs /logs/glyphs.png ${L.cw} ${L.ch}\ncolors ${LOG_COLORS().map(hex).join(" ")}\nn ${logs.lines.length}\n`;
-      return new Response(head + logLinesTxt(logs) + "\n", { headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" } });
+      const head = `box ${L.x} ${L.y} ${L.w} ${L.h} ${L.rowh}\nglyphs /logs/glyphs.png${L.face ? `?font=${font}` : ""} ${L.cw} ${L.ch}\ncolors ${LOG_COLORS(font).map(hex).join(" ")}\nn ${logs.lines.length}\n`;
+      return new Response(head + logLinesTxt(logs, font) + "\n", { headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" } });
+    }
+
+    if (url.pathname === "/fonts.png") {  // Settings' font list, see FONTLIST
+      const svg = fontListSVG(font), key = `fonts|${await contentTag(svg)}`, hit = RENDERED.get(key);
+      const png = hit ? hit.png : await renderPng(svg, FONTS.map((f) => f.id));
+      if (!hit) RENDERED.set(key, { at: Date.now(), png });
+      return pngResponse(png);
     }
 
     let page = url.searchParams.get("page");
@@ -331,15 +455,16 @@ export default {
     const listMode = url.searchParams.get("list") === "playlists" ? "playlists" : "tracks";
     const T = {}, t0 = Date.now(), timed = (k, p) => Promise.resolve(p).then((v) => ((T[k] = Date.now() - t0), v));
     const logs = page === "logs";
-    const [wx, claude, music, launch, playlistsOk, logNow, logBody, radarN] = await Promise.all([
+    const [wx, claude, music, launch, playlistsOk, logNow, logBody, radarN, space] = await Promise.all([
       timed("wx", cachedWeather(cfg).catch(() => null)),
       timed("claude", authed ? claudeUsage(env, cfg) : null),
-      timed("music", page === "music" ? musicData(env, authed) : null),
+      timed("music", page === "music" ? musicData(env, authed, !(vizDraws && VIZ(font)?.kind === 1)) : null),
       (page === "launch" || logs) && authed ? launchConfig(env, page === "launch") : null,
       page === "music" && listMode === "playlists" && authed ? playlistRows(env, ctx).then((r) => !!r, () => false) : false,
       logs && authed ? nowPlaying(env).catch(() => ({ linked: true, error: "fetch" })) : null,
       logs && authed && request.method === "POST" ? request.text().then((t) => t.slice(-24576), () => "") : "",
       logs ? radarFrameTimes().then((t) => t.length) : 0,
+      page === "space" ? timed("space", cachedSpace().catch(() => null)) : null,
     ]);
     let data;
     try {
@@ -354,8 +479,7 @@ export default {
       const last = times[times.length - 1];
       data.radarTime = last ? radarLabel(last, cfg.tz) : null;
       if (url.searchParams.get("radar") !== "0") {
-        radarBaseHref ??= `data:image/png;base64,${b64(new Uint8Array(radarBasePng))}`;
-        data.radarBaseHref = radarBaseHref;
+        data.radarBaseHref = radarBaseHref[font] ||= `data:image/png;base64,${b64(new Uint8Array(radarBaseOf(font)))}`;
         try {
           const r = last ? await fetchRadarFrame(last) : null;
           if (r && r.ok) data.radarHref = `data:image/png;base64,${b64(new Uint8Array(await r.arrayBuffer()))}`;
@@ -366,6 +490,7 @@ export default {
     data.claude = claude;
     data.launch = launch;
     data.np = np;
+    data.space = space, data.spaceDraws = url.searchParams.get("space") === "1";
     if (logs) data.logs = authed ? buildLogs(logBody, { tz: cfg.tz, launch, music: logNow, claude, weatherOk: !!wx, radarFrames: radarN })
       : { status: [], lines: [], device: "Logs need the dashboard key." };
     if (logs) data.logs.clientDraws = url.searchParams.get("lines") === "1";
@@ -373,30 +498,33 @@ export default {
     data.wifiTab = url.searchParams.get("wifi") === "1";
     data.gamesTab = url.searchParams.get("games") === "1";
     data.photosTab = url.searchParams.get("photos") === "1";
+    data.looksTab = url.searchParams.get("looks") === "1";
+    if (page === "settings" && data.looksTab) data.lookPics = lookPics ||= Object.fromEntries(Object.entries({ standard: standardPic, lcars: lcarsPic, tron: tronPic, pipboy: pipboyPic, winamp: winampPic, win31: win31Pic, cyber: cyberPic }).map(([id, png]) => [id, `data:image/png;base64,${b64(new Uint8Array(png))}`]));
     data.saver = url.searchParams.get("saver");
     data.slide = url.searchParams.get("slide");
     if (page === "music") {
-      data.listMode = listMode, data.playlistsOk = playlistsOk, data.clientProgress = url.searchParams.get("np") === "1";
+      data.listMode = listMode, data.playlistsOk = playlistsOk, data.clientProgress = url.searchParams.get("np") === "1", data.vizDraws = vizDraws;
       data.music = music;
     }
 
-    data.fontId = font;
-    const fonts = page === "settings" ? FONTS.map((f) => f.id) : logs ? [font, "inter", "mono"] : [font];
-    const svg = renderSVG(data, { page, font });
-    const etag = `"${await contentTag(fonts.join(",") + "|" + svg)}"`;
+    data.fontId = font, data.baseFont = FONTS.find((f) => f.id === baseFont(url)).skin ? FONTS[0].id : baseFont(url);
+    const fonts = page === "settings" ? (data.looksTab ? [font, "inter"] : FONTS.map((f) => f.id)) : logs ? [font, "inter", "mono"] : [font];
+    const svg = renderSVG(data, { page, font }), dark = url.searchParams.get("glow") === "1";
+    const etag = `"${await contentTag(`${fonts.join(",")}|${dark}|${svg}`)}"`;
     if (!logs && (request.headers.get("if-none-match") || "").split(/,\s*/).includes(etag))
-      return new Response(null, { status: 304, headers: { etag, "cache-control": "no-store" } });
+      return new Response(null, { status: 304, headers: { etag, "cache-control": "no-store", ...await layoutHeader() } });
     const hit = logs ? null : RENDERED.get(etag);
     let png = hit && hit.png;
     if (!png) {
       const t1 = Date.now();
-      png = await renderPng(svg, fonts);
+      png = await renderPng(svg, fonts, { dark });
       T.render = Date.now() - t1;
       if (RENDERED.size > 40) RENDERED.clear();
       if (!logs) RENDERED.set(etag, { at: Date.now(), png });
     }
     const res = pngResponse(png);
     if (!logs) res.headers.set("etag", etag);
+    res.headers.set("x-layout", (await layoutHeader())["x-layout"]);
     res.headers.set("server-timing", Object.entries(T).map(([k, v]) => `${k};dur=${v}`).join(", "));
     return res;
   },
@@ -408,7 +536,8 @@ export default {
 //                     "colors CARD HL BAR" (hex), then "list KEY N CUR", "tile PATH" (the device
 //                     adds &t=K) and "pick PATH" (adds &i=ROW), or "list none REASON"
 //                     plus the player for the progress bar and clock: "np ID PLAYING PROG_MS DUR_MS",
-//                     "bar X Y W H FILL PAUSED", "clock X BASELINE", "digits PATH H BASE W0..W10"
+//                     "bar X Y W H FILL PAUSED", "clock X BASELINE", "digits PATH H BASE W0..W10",
+//                     and in some looks "viz KIND X Y W H" (a visualizer goes there) and "knob W H" (the bar is a slider)
 //   /music/tile.png   rows K*PERTILE..; pl+s (tracks) or mode=playlists&v (playlists) only key caches
 //   /music/digits.png the clock's digits 0-9 and ":" (RGBA), one row
 const hex = (c) => c.replace("#", "");
@@ -417,11 +546,13 @@ async function musicRoute(url, env, ctx) {
   if (!keyOk(url, env)) return text("unauthorized\n", 401);
   const V = LIST.view, Hd = LIST.head, pls = url.searchParams.get("mode") === "playlists";
   if (url.pathname === "/music/list.txt") {
+    const font = fontParam(url), lc = LIST_COLORS(font), nc = NP_COLORS(font);
     let head = `box ${V.x} ${V.y} ${V.w} ${V.h} ${LIST.rowH} ${LIST.perTile}\nhead ${Hd.x} ${Hd.y} ${Hd.w} ${Hd.h}\n` +
-      `colors ${hex(LIST_COLORS.card)} ${hex(LIST_COLORS.hl)} ${hex(LIST_COLORS.bar)}\n`;
-    const st = await playerState(env).catch(() => null), font = fontParam(url), dc = digitCells(font);
-    head += `${npLine(st)}\nbar ${NP.bar.x} ${NP.bar.y} ${NP.bar.w} ${NP.bar.h} ${hex(NP_COLORS.fill)} ${hex(NP_COLORS.paused)}\n` +
-      `clock ${NP.clock.x} ${NP.clock.y}\ndigits /music/digits.png?font=${font} ${dc.h} ${dc.base} ${dc.w.join(" ")}\n`;
+      `colors ${hex(lc.card)} ${hex(lc.hl)} ${hex(lc.bar)}\n`;
+    const st = await playerState(env).catch(() => null), dc = digitCells(font), vz = VIZ(font), knob = KNOB(font);
+    head += `${npLine(st)}\nbar ${NP.bar.x} ${NP.bar.y} ${NP.bar.w} ${NP.bar.h} ${hex(nc.fill)} ${hex(nc.paused)}\n` +
+      `clock ${NP.clock.x} ${NP.clock.y}\ndigits /music/digits.png?font=${font} ${dc.h} ${dc.base} ${dc.w.join(" ")}\n` +
+      (vz ? `viz ${vz.kind} ${vz.x} ${vz.y} ${vz.w} ${vz.h}\n` : "") + (knob ? `knob ${knob.w} ${knob.h}\n` : "");
     let l = null;
     try { l = pls ? await playlistsList(env, ctx, st) : await playingList(env, st); } catch { /* reported as none */ }
     if (pls) {
@@ -433,7 +564,7 @@ async function musicRoute(url, env, ctx) {
   }
   if (url.pathname === "/music/digits.png") {
     const font = fontParam(url), key = `digits|${font}`, hit = RENDERED.get(key);
-    const png = hit ? hit.png : await renderPng(digitsSVG(font), [font]);
+    const png = hit ? hit.png : await renderPng(digitsSVG(font), [font], { alpha: true });
     if (!hit) RENDERED.set(key, { at: Date.now(), png });
     return pngResponse(png);
   }
@@ -452,7 +583,7 @@ async function musicRoute(url, env, ctx) {
       rows = tracks && trackRows(tracks);
     }
     if (!rows) return text("no list\n", 404);
-    const png = await renderPng(listTileSVG(rows, t * LIST.perTile, font), [font]);
+    const png = await renderPng(listTileSVG(rows, t * LIST.perTile, font), [font], { dark: true });
     if (RENDERED.size > 50) RENDERED.clear();
     RENDERED.set(key, { at: Date.now(), png });
     return pngResponse(png);

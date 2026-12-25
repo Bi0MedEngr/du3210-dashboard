@@ -1,0 +1,248 @@
+the open ocean
+the Arctic Ocean
+the Southern Ocean
+the North Atlantic Ocean
+the North Pacific Ocean
+the South Pacific Ocean
+the Indian Ocean
+the South Atlantic Ocean
+the Black Sea
+the Philippine Sea
+the Tasman Sea
+the Bay of Bengal
+the South China Sea
+the Arabian Sea
+the Beaufort Sea
+the Caribbean Sea
+the Gulf of Mexico
+the Labrador Sea
+Hudson Bay
+the Caspian Sea
+Baffin Bay
+the Gulf of Alaska
+the Red Sea
+the Sea of Okhotsk
+the Weddell Sea
+the Persian Gulf
+the Mediterranean Sea
+the Ross Sea
+the Coral Sea
+the Sea of Japan
+the Norwegian Sea
+the Greenland Sea
+the Banda Sea
+the Mozambique Channel
+the Gulf of Guinea
+the Baltic Sea
+the Barents Sea
+the North Sea
+the East China Sea
+the Chukchi Sea
+the Arafura Sea
+the Laccadive Sea
+the Bellingshausen Sea
+the Davis Strait
+the Kara Sea
+the Laptev Sea
+the Bering Sea
+the Sargasso Sea
+the Great Australian Bight
+the Northwest Passage
+the Solomon Sea
+Tanzania
+Western Sahara
+Canada
+the United States
+Kazakhstan
+Uzbekistan
+Papua New Guinea
+Indonesia
+Argentina
+Chile
+the DR Congo
+Somalia
+Kenya
+Sudan
+Chad
+Haiti
+the Dominican Republic
+Russia
+Norway
+Greenland
+South Africa
+Lesotho
+Mexico
+Uruguay
+Brazil
+Bolivia
+Peru
+Colombia
+Panama
+Costa Rica
+Nicaragua
+Honduras
+Guatemala
+Belize
+Venezuela
+Guyana
+Suriname
+France
+Ecuador
+Cuba
+Zimbabwe
+Botswana
+Namibia
+Senegal
+Mali
+Mauritania
+Benin
+Niger
+Nigeria
+Cameroon
+Togo
+Ghana
+Cote d'Ivoire
+Guinea
+Guinea-Bissau
+Liberia
+Sierra Leone
+Burkina Faso
+the Central African Republic
+the Congo
+Gabon
+Equatorial Guinea
+Zambia
+Malawi
+Mozambique
+Angola
+Madagascar
+Tunisia
+Algeria
+Jordan
+the United Arab Emirates
+Iraq
+Oman
+Cambodia
+Thailand
+Laos
+Myanmar
+Vietnam
+North Korea
+South Korea
+Mongolia
+India
+Bangladesh
+Bhutan
+Nepal
+Pakistan
+Afghanistan
+Tajikistan
+Kyrgyzstan
+Turkmenistan
+Iran
+Syria
+Armenia
+Sweden
+Belarus
+Ukraine
+Poland
+Austria
+Hungary
+Moldova
+Romania
+Lithuania
+Latvia
+Estonia
+Germany
+Bulgaria
+Greece
+Turkey
+Albania
+Croatia
+Switzerland
+Belgium
+the Netherlands
+Portugal
+Spain
+Ireland
+New Zealand
+Australia
+Sri Lanka
+China
+Taiwan
+Italy
+Denmark
+the United Kingdom
+Iceland
+Azerbaijan
+Georgia
+the Philippines
+Malaysia
+Finland
+Slovakia
+Czechia
+Eritrea
+Japan
+Paraguay
+Yemen
+Saudi Arabia
+Antarctica
+Morocco
+Egypt
+Libya
+Ethiopia
+Somaliland
+Uganda
+Bosnia and Herzegovina
+North Macedonia
+Serbia
+South Sudan
+Minnesota, USA
+Montana, USA
+North Dakota, USA
+Hawaii, USA
+Idaho, USA
+Washington, USA
+Arizona, USA
+California, USA
+Colorado, USA
+Nevada, USA
+New Mexico, USA
+Oregon, USA
+Utah, USA
+Wyoming, USA
+Arkansas, USA
+Iowa, USA
+Kansas, USA
+Missouri, USA
+Nebraska, USA
+Oklahoma, USA
+South Dakota, USA
+Louisiana, USA
+Texas, USA
+Connecticut, USA
+Massachusetts, USA
+New Hampshire, USA
+Vermont, USA
+Alabama, USA
+Florida, USA
+Georgia, USA
+Mississippi, USA
+South Carolina, USA
+Illinois, USA
+Indiana, USA
+Kentucky, USA
+North Carolina, USA
+Ohio, USA
+Tennessee, USA
+Virginia, USA
+Wisconsin, USA
+West Virginia, USA
+Delaware, USA
+Maryland, USA
+New Jersey, USA
+New York, USA
+Pennsylvania, USA
+Maine, USA
+Michigan, USA
+Alaska, USA

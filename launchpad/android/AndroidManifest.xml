@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.bi0medengr.launchpad"
+    android:versionCode="1" android:versionName="1.0">
+  <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="24"/>
+  <uses-permission android:name="android.permission.INTERNET"/>
+  <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+  <application android:label="elgringo" android:icon="@drawable/icon" android:allowBackup="false"
+      android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen">
+    <activity android:name=".PadActivity" android:launchMode="singleTask" android:screenOrientation="sensorLandscape"
+        android:configChanges="orientation|screenSize|keyboard|keyboardHidden|screenLayout|uiMode">
+      <intent-filter>
+        <action android:name="android.intent.action.MAIN"/>
+        <category android:name="android.intent.category.LAUNCHER"/>
+      </intent-filter>
+    </activity>
+    <receiver android:name=".BootReceiver">
+      <intent-filter><action android:name="android.intent.action.BOOT_COMPLETED"/></intent-filter>
+    </receiver>
+  </application>
+</manifest>

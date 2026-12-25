@@ -4,7 +4,8 @@
   radar_basemap.py CENSUS_DIR OUT_DIR
 
 CENSUS_DIR holds the unzipped cb_2023_us_county_500k, cb_2023_us_state_500k and
-tl_2023_us_primaryroads shapefiles (www2.census.gov). Writes OUT_DIR/radar_base.png
+tl_2023_us_primaryroads shapefiles (www2.census.gov). Writes OUT_DIR/radar_base.png,
+OUT_DIR/radar_base_win31.png (the same map in sixteen colors, two pixels for one, for that look)
 and OUT_DIR/radar_area.json (the EPSG:3857 bbox the radar frames are requested for).
 Needs pyshp and Pillow. Colors match the dashboard (and the earlier dark NWS map).
 """
@@ -38,6 +39,30 @@ def rings(sh):
     p = list(sh.parts) + [len(sh.points)]
     return [sh.points[p[i]:p[i + 1]] for i in range(len(p) - 1)]
 
+def sixteen(counties, states, roads):  # as a program of 1993 would draw it
+    w, h, s = W // 2, H // 2, 0.5
+    img = Image.new("RGB", (w, h), (255, 255, 255))
+    img.putdata([(0, 255, 255) if (x + y) % 2 else (255, 255, 255) for y in range(h) for x in range(w)])  # the sea, dithered
+    d = ImageDraw.Draw(img)
+    d.fontmode = "1"
+    line = lambda sh, c, k=1: [d.line([px(*p, s) for p in r], fill=c, width=k) for r in rings(sh)]
+    for sh in counties: [d.polygon([px(*p, s) for p in r], fill=(255, 255, 255)) for r in rings(sh)]
+    for sh in counties: line(sh, (192, 192, 192))
+    for sh in roads: line(sh, (128, 0, 0))
+    for sh in states: line(sh, (0, 0, 0))
+    path = os.path.join(os.path.dirname(__file__), "..", "fonts", "Dash93.ttc")
+    font = next(f for f in (ImageFont.truetype(path, 11, index=i) for i in range(40)) if f.getname()[0] == "Dash93 R11")
+    for name, lon, lat in CITIES:
+        x, y = (round(v) for v in px(lon, lat, s))
+        if not (3 < x < w - 3 and 3 < y < h - 3): continue
+        tw = round(d.textlength(name, font=font))
+        tx = x + 5 if x + 5 + tw < w - 2 else x - 4 - tw
+        ty = max(9, y + 4)
+        d.rectangle((tx - 1, ty - 9, tx + tw, ty + 2), fill=(255, 255, 255))
+        d.text((tx, ty), name, font=font, fill=(0, 0, 0), anchor="ls")
+        d.rectangle((x - 2, y - 2, x + 2, y + 2), fill=(0, 0, 0)), d.rectangle((x - 1, y - 1, x + 1, y + 1), fill=(255, 255, 0))
+    return img.resize((W, H), Image.NEAREST)
+
 def main(census, out):
     img = Image.new("RGB", (W * SS, H * SS), WATER)
     d = ImageDraw.Draw(img)
@@ -50,16 +75,16 @@ def main(census, out):
         for r in rings(s):
             d.line([px(*p) for p in r], fill=COUNTY, width=SS)
     rd = shapefile.Reader(os.path.join(census, "tl_2023_us_primaryroads"))
-    for sr in rd.iterShapeRecords():
-        if near(sr.shape.bbox, 0.2) and sr.record["MTFCC"] == "S1100":
-            for r in rings(sr.shape):
-                d.line([px(*p) for p in r], fill=ROAD, width=2 * SS, joint="curve")
+    roads = [sr.shape for sr in rd.iterShapeRecords() if near(sr.shape.bbox, 0.2) and sr.record["MTFCC"] == "S1100"]
+    for s in roads:
+        for r in rings(s):
+            d.line([px(*p) for p in r], fill=ROAD, width=2 * SS, joint="curve")
     for s in states:                          # coastline + state lines over everything
         for r in rings(s):
             d.line([px(*p) for p in r], fill=BORDER, width=2 * SS, joint="curve")
     img = img.resize((W, H), Image.LANCZOS)
 
-    font = ImageFont.truetype(os.path.join(os.path.dirname(__file__), "..", "fonts", "DejaVuSans.ttf"), 17)
+    font = ImageFont.truetype(os.path.join(os.path.dirname(__file__), "..", "fonts", "DejaVuSans-Regular.ttf"), 17)
     halo = Image.new("L", (W, H), 0)
     hd, td = ImageDraw.Draw(halo), []
     for name, lon, lat in CITIES:
@@ -80,6 +105,7 @@ def main(census, out):
 
     os.makedirs(out, exist_ok=True)
     img.save(os.path.join(out, "radar_base.png"), optimize=True)
+    sixteen(counties, states, roads).quantize(16).save(os.path.join(out, "radar_base_win31.png"), optimize=True)
     area = {"crs": "EPSG:3857", "bbox": [round(X0), round(Y0), round(X1), round(Y1)], "width": W, "height": H,
             "lon": [WEST, EAST], "lat": [round(SOUTH, 3), NORTH]}
     json.dump(area, open(os.path.join(out, "radar_area.json"), "w"), indent=1)

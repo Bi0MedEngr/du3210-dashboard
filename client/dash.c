@@ -151,7 +151,13 @@ static inline void put(unsigned x, unsigned y, uint32_t p) {
 }
 
 // Map a logical 1600x600 point to the physical framebuffer.
+static struct { uint32_t *px; int x, y, w, h, done; } ov;  // px: the drawing goes here instead (lit() below); done: what is behind it is there
 static inline void plot(int x, int y, uint32_t p) {
+  if (__builtin_expect(ov.px != NULL, 0)) {
+    x -= ov.x, y -= ov.y;
+    if (x >= 0 && y >= 0 && x < ov.w && y < ov.h) ov.px[(size_t)y * ov.w + x] = p;
+    return;
+  }
   switch (fb.rot) {
     case 90: put(fb.v.xres - 1 - y, x, p); break;
     case 180: put(fb.v.xres - 1 - x, fb.v.yres - 1 - y, p); break;
@@ -303,6 +309,7 @@ static int parse_url(const char *u) {
 // header plus the layout's "! tz MINUTES". Guarded by mu.
 #define CLK_NO_TZ 9999
 static pthread_mutex_t mu;  // defined below
+static pthread_cond_t wake = PTHREAD_COND_INITIALIZER;
 static long long clk_utc;   // unix time at monotonic clk_at; 0 = not known yet
 static double clk_at;
 static int clk_tz = CLK_NO_TZ;
@@ -330,6 +337,7 @@ static char key_q[80];  // "&key=..." from DASH_KEY, or empty
 // returns NULL with resp_304 set, and a 200's ETag lands in resp_etag.
 static __thread const char *req_inm;
 static __thread char resp_etag[24];
+static __thread char resp_layout[24];  // X-Layout: which tap regions this page (or /layout.txt) goes with
 static __thread int resp_304;
 static __thread int resp_stalled;  // the connection went quiet before the answer was whole
 
@@ -341,7 +349,7 @@ static __thread int resp_stalled;  // the connection went quiet before the answe
 // GET path from h:pt (timeout in s); returns body (malloc'd) and its length, or NULL.
 // GET, or POST when body is given (text/plain).
 static uint8_t *http_req(const char *h, const char *pt, const char *path, const char *body, size_t bodylen, size_t *outlen, int timeout) {
-  resp_304 = 0, resp_etag[0] = 0, resp_stalled = 0;
+  resp_304 = 0, resp_etag[0] = 0, resp_layout[0] = 0, resp_stalled = 0;
   struct addrinfo hints = {.ai_family = AF_INET, .ai_socktype = SOCK_STREAM}, *ai = NULL;
   int e = getaddrinfo(h, pt, &hints, &ai);
   if (e) return logf_("dns %s: %s", h, gai_strerror(e)), NULL;
@@ -389,6 +397,13 @@ static uint8_t *http_req(const char *h, const char *pt, const char *path, const 
   close(s);
   uint8_t *hdr_end = memmem(buf, len, "\r\n\r\n", 4);
   if (hdr_end && h == host) clk_header(buf, hdr_end);
+  if (hdr_end && h == host) for (const char *q = (const char *)buf; q && q < (const char *)hdr_end; q = memchr(q, '\n', (const char *)hdr_end - q)) {
+    while (q < (const char *)hdr_end && (*q == '\n' || *q == '\r')) q++;
+    if (strncasecmp(q, "X-Layout:", 9)) continue;
+    const char *v = q + 9 + strspn(q + 9, " ");
+    size_t vl = strcspn(v, "\r\n");
+    if (vl < sizeof resp_layout) memcpy(resp_layout, v, vl), resp_layout[vl] = 0;
+  }
   if (hdr_end && len >= 12 && !memcmp(buf + 9, "304", 3)) {  // unchanged since req_inm
     resp_304 = 1;
     free(buf);
@@ -538,10 +553,38 @@ static int prefetch_s = 300;  // refresh of pages not on screen; "! prefetch SEC
 static char launch_host[48], launch_port[8];  // the Mac running the launch pad helper (from the layout)
 static int launch_icon = 0, launch_icon_top = 0;  // icon box in a launch cell (flash); 0 = the whole cell
 
+// The font list on Settings > Display: "! fonts X Y W H ROWH ID..." gives its box and rows, and
+// /fonts.png every row twice, plain (left half) and picked (right). Scrolled like the playlist,
+// painted and fetched by fonts_*() below. Guarded by mu.
+#define FMAX 40
+static struct {
+  int x, y, w, h, rowh, n;
+  char id[FMAX][16];
+  uint8_t *img, *next;         // on screen; waiting for the page in its look, or the last one shown
+  const void *of, *next_of;    // the looks (skin_t) they were drawn in
+  double retry;
+  unsigned gen;
+} fl;
+static void fonts_layout(const char *p) {
+  int v[5], k = 0, at = 0, len;
+  char id[FMAX][16];
+  if (sscanf(p, "%d %d %d %d %d%n", &v[0], &v[1], &v[2], &v[3], &v[4], &at) != 5) return;
+  if (v[0] < 0 || v[1] < 0 || v[2] < 20 || v[3] < 20 || v[4] < 20 || v[0] + v[2] > LW || v[1] + v[3] > LH) return;
+  while (k < FMAX && sscanf(p + at, " %15s%n", id[k], &len) == 1) at += len, k++;
+  pthread_mutex_lock(&mu);
+  if (k != fl.n || v[2] != fl.w || v[4] != fl.rowh || memcmp(id, fl.id, sizeof id[0] * k)) free(fl.img), free(fl.next), fl.img = fl.next = NULL, fl.of = fl.next_of = NULL, fl.gen++;
+  fl.x = v[0], fl.y = v[1], fl.w = v[2], fl.h = v[3], fl.rowh = v[4], fl.n = k;
+  memset(fl.id, 0, sizeof fl.id);
+  for (int i = 0; i < k; i++) snprintf(fl.id[i], sizeof fl.id[i], "%s", id[i]);
+  pthread_mutex_unlock(&mu);
+}
+
+static char layout_tag[24];  // the X-Layout of the regions in taps (guarded by mu)
 static void load_layout(void) {
   size_t n;
-  char *b = (char *)http_get("/layout.txt?v=9", &n);
+  char *b = (char *)http_get("/layout.txt?v=10", &n), tag[24];
   if (!b) return;
+  snprintf(tag, sizeof tag, "%s", resp_layout);
   b = realloc(b, n + 1);
   b[n] = 0;
   tap_t t[MAXT];
@@ -558,6 +601,7 @@ static void load_layout(void) {
         clk_tz = pf;
         pthread_mutex_unlock(&mu);
       } else if (sscanf(line, "! prefetch %d", &pf) == 1 && pf >= 30) prefetch_s = pf;
+      else if (!strncmp(line, "! fonts ", 8)) fonts_layout(line + 8);
       else if (sscanf(line, "! launchicon %d %d", &launch_icon, &launch_icon_top) == 2) continue;
       else if (sscanf(line, "! launch %47s %7s", lh, lp) == 2 && strspn(lh, "0123456789.") == strlen(lh) && strspn(lp, "0123456789") == strlen(lp)) {
         pthread_mutex_lock(&mu);
@@ -573,6 +617,7 @@ static void load_layout(void) {
   pthread_mutex_lock(&mu);
   memcpy(taps, t, sizeof t[0] * k);
   ntaps = k;
+  snprintf(layout_tag, sizeof layout_tag, "%s", tag);
   memcpy(refresh_hint, hint, sizeof hint[0] * nh);
   nhints = nh;
   pthread_mutex_unlock(&mu);
@@ -794,6 +839,7 @@ static void settings_load(void) {
   char line[64];
   while (fgets(line, sizeof line, f)) {
     line[strcspn(line, "\r\n")] = 0;
+    if (!strcmp(line, "font=lcars")) strcpy(line, "skin=lcars");  // how it was saved for a day
     if (setting_ok(line) && strlen(settings_q) + strlen(line) + 2 < sizeof settings_q)
       strcat(settings_q, "&"), strcat(settings_q, line);
   }
@@ -852,7 +898,6 @@ static void settings_save(void) {
     sync();
   }
 }
-static int settings_set(const char *kv) { return settings_put(kv) ? settings_save(), 1 : 0; }
 
 #include "wifi.c"
 
@@ -872,6 +917,8 @@ typedef struct {
   uint8_t *png;
   size_t pnglen;
   double used;  // last shown
+  const void *look;  // the look (skin_t) it was asked for in
+  int lit;  // rgb has the look's glow in it
 } page_t;
 #define KEEP_RGB 3
 static page_t pages[MAXT];
@@ -898,15 +945,15 @@ static page_t *page_slot(const char *name) {  // call with mu held
 // The choice rows on the Settings pages (brightness, screensaver): the Worker draws them, but the
 // highlight follows settings_q here, so a tap shows at once and a page fetched before the tap
 // can't move it back. A button's fill tells whether the picture has it highlighted; if that's
-// wrong it is recolored in place. Colors as in dashboard.mjs. Call with mu held.
-static const struct { const char *key, *dflt; uint8_t text[3]; double r; } CHOICE[] = {
-  {"set:bright=", "", {138, 160, 198}, 16}, {"set:saver=", "5", {242, 246, 255}, 20}, {"set:slide=", "15", {242, 246, 255}, 20}};
-static int settings_sync(page_t *p) {  // returns how many buttons changed
-  static const uint8_t card[3] = {22, 35, 63}, edge[3] = {34, 49, 80}, dim[3] = {29, 58, 99}, acc[3] = {74, 168, 255};
+// wrong it is recolored in place. Colors as in skin.c. Call with mu held.
+static const struct { const char *key, *dflt; int big; double r; } CHOICE[] = {{"set:bright=", "", 0, 16}, {"set:saver=", "5", 1, 20}, {"set:slide=", "15", 1, 20}};
+static int settings_fix(page_t *p, int look) {  // returns how many buttons changed; look: would change
+  const skin_t *sk = skin_in(settings_q);  // not the one on screen: this runs in the fetch thread too
+  const uint8_t *card = sk->off, *dim = sk->on;
   int changed = 0;
   for (int i = 0; p->rgb && i < ntaps; i++) {
     const tap_t *b = &taps[i];
-    if (strcmp(b->only, p->name) || b->x < 4 || b->y < 4 || b->w < 40 || b->h < 40 || b->x + b->w + 4 > p->w || b->y + b->h + 4 > p->h) continue;
+    if (strcmp(b->only, p->name) || b->x < 6 || b->y < 4 || b->w < 40 || b->h < 40 || b->x + b->w + 4 > p->w || b->y + b->h + 4 > p->h) continue;
     for (int k = 0; k < (int)(sizeof CHOICE / sizeof *CHOICE); k++) {
       size_t kl = strlen(CHOICE[k].key);
       if (strncmp(b->page, CHOICE[k].key, kl)) continue;
@@ -919,9 +966,23 @@ static int settings_sync(page_t *p) {  // returns how many buttons changed
       const uint8_t *fs = p->rgb + ((size_t)(b->y + 8) * p->w + b->x + b->w / 2) * 3;
       int dc = 0, dd = 0;
       for (int c = 0; c < 3; c++) dc += abs(fs[c] - card[c]), dd += abs(fs[c] - dim[c]);
-      if ((dc > 12 && dd > 12) || (dd < dc) == on) continue;  // not a button as we know it, or already right
-      const uint8_t *f0 = on ? card : dim, *f1 = on ? dim : card, *t0 = on ? CHOICE[k].text : acc, *t1 = on ? acc : CHOICE[k].text, *e1 = on ? acc : edge;
-      double half = on ? 1.5 : 0.75, r = CHOICE[k].r;
+      if ((dc > (p->lit ? 90 : 12) && dd > (p->lit ? 90 : 12)) || (dd < dc) == on) continue;  // not a button as we know it, or already right
+      changed++;
+      if (look) continue;
+      const uint8_t *f0 = on ? card : dim, *f1 = on ? dim : card, *off = CHOICE[k].big ? sk->offtext2 : sk->offtext, *t0 = on ? off : sk->ontext, *t1 = on ? sk->ontext : off, *e1 = on ? sk->onedge : sk->offedge;
+      if (sk->light) {  // a Windows button: up, or down and navy
+        int x0 = (b->x + 1) & ~1, y0 = (b->y + 1) & ~1, U = (b->w + 1) / 2, V = (b->h + 1) / 2;
+        for (int y = 0; y < V * 2; y++)
+          for (int x = 0; x < U * 2; x++) {
+            int now = win_px(x / 2, y / 2, U, V, on, on), was = win_px(x / 2, y / 2, U, V, !on, !on);
+            uint8_t *d = p->rgb + ((size_t)(y0 + y) * p->w + x0 + x) * 3;
+            if (now < 0) continue;
+            if (now != (on ? 4 : 1) || was != (on ? 1 : 4)) memcpy(d, WIN[now], 3);
+            else memcpy(d, abs(d[0] - f0[0]) + abs(d[1] - f0[1]) + abs(d[2] - f0[2]) < abs(d[0] - t0[0]) + abs(d[1] - t0[1]) + abs(d[2] - t0[2]) ? f1 : t1, 3);
+          }
+        continue;
+      }
+      double half = on ? 1.5 : 0.75, r = sk->blocks ? b->h / 2.0 : sk->max_r && CHOICE[k].r > sk->max_r ? sk->max_r : CHOICE[k].r;
       int den = 0;
       for (int c = 0; c < 3; c++) den += (t0[c] - f0[c]) * (t0[c] - f0[c]);
       for (int y = b->y - 3; y < b->y + b->h + 3; y++)
@@ -936,7 +997,12 @@ static int settings_sync(page_t *p) {  // returns how many buttons changed
             for (int c = 0; c < 3; c++) d[c] = (uint8_t)(f1[c] + (t1[c] - f1[c]) * a + 0.5);
             continue;
           }
-          const uint8_t *bg = p->rgb + ((size_t)y * p->w + b->x - 4) * 3;  // the page behind, beside the button
+          const uint8_t *l = p->rgb + ((size_t)y * p->w + b->x - 6) * 3;  // the page behind, beside the button: the
+          int bg[3];                                                      // middle of three, so a line there doesn't count
+          for (int c = 0; c < 3; c++) {
+            int lo = l[c] < l[c + 3] ? l[c] : l[c + 3], hi = l[c] + l[c + 3] - lo;
+            bg[c] = l[c + 6] < lo ? lo : l[c + 6] > hi ? hi : l[c + 6];
+          }
           double in = clampd(0.5 - s, 0, 1), ring = clampd(half + 0.5 - fabs(s), 0, 1);
           for (int c = 0; c < 3; c++) {
             double v = bg[c] + (f1[c] - bg[c]) * in;
@@ -944,10 +1010,24 @@ static int settings_sync(page_t *p) {  // returns how many buttons changed
           }
           memcpy(d, o, 3);
         }
-      changed++;
     }
   }
   return changed;
+}
+
+// A decoded page as this look shows it: the picked buttons, then the glow. Call with mu held.
+static void page_light(page_t *p) {
+  settings_fix(p, 0);
+  if (!p->rgb || !p->look || !((const skin_t *)p->look)->glow) return;
+  glow_box_t skip[24];
+  p->lit = glow_add(p->rgb, p->rgb, p->w, p->h, skip, glow_skips(p->png, p->pnglen, skip, 24));
+}
+static int settings_sync(page_t *p) {
+  if (!p->lit) return settings_fix(p, 0);
+  int n = settings_fix(p, 1), w, h, c;
+  uint8_t *rgb = n ? stbi_load_from_memory(p->png, (int)p->pnglen, &w, &h, &c, 3) : NULL;  // from the start: the glow is around the old ones
+  if (rgb) free(p->rgb), p->rgb = rgb, p->lit = 0, page_light(p);
+  return n;
 }
 
 // The page on screen must be decoded; past KEEP_RGB decoded pages, drop the least recently
@@ -956,7 +1036,7 @@ static void page_hot(page_t *p, double t) {
   if (!p->rgb && p->png) {
     int w, h, c;
     p->rgb = stbi_load_from_memory(p->png, (int)p->pnglen, &w, &h, &c, 3);
-    if (p->rgb) p->w = w, p->h = h, p->gen++, settings_sync(p);
+    if (p->rgb) p->w = w, p->h = h, p->gen++, p->lit = 0, page_light(p);
   }
   p->used = t;
   for (;;) {
@@ -974,6 +1054,30 @@ static void page_hot(page_t *p, double t) {
 
 static int list_mode;  // Music list: 0 the playing playlist's tracks, 1 the user's playlists (guarded by mu)
 
+// After a page has come in, before it is shown: if the Worker's buttons have moved since the tap
+// regions were loaded, load them again and forget the other pages, whose pictures are as old.
+static void layout_check(const char *name) {
+  static double again;  // fetch thread only
+  char tag[24], was[24];
+  snprintf(tag, sizeof tag, "%s", resp_layout);
+  pthread_mutex_lock(&mu);
+  snprintf(was, sizeof was, "%s", layout_tag);
+  pthread_mutex_unlock(&mu);
+  if (!*tag || !strcmp(tag, was) || now_s() < again) return;
+  again = now_s() + 10;  // two Worker versions can answer in turn for a moment
+  load_layout();
+  pthread_mutex_lock(&mu);
+  int moved = *was && strcmp(layout_tag, was);
+  for (int i = 0; moved && i < npages; i++) {
+    page_t *p = &pages[i];
+    if (!strcmp(p->name, name)) continue;
+    p->at = p->retry = 0, p->etag[0] = 0;
+    if (strcmp(p->name, want)) free(p->rgb), free(p->png), p->rgb = p->png = NULL;
+  }
+  pthread_mutex_unlock(&mu);
+  if (moved) logf_("layout: buttons moved, tap regions loaded again");
+}
+
 static int fetch_page(const char *name) {
   char path[256], q[sizeof settings_q];
   pthread_mutex_lock(&mu);
@@ -981,9 +1085,11 @@ static int fetch_page(const char *name) {
   int pls = list_mode;
   pthread_mutex_unlock(&mu);
   // radar=0: the client draws the radar map and frames itself (see radar_fetch).
-  // wifi=1: this client has the Wi-Fi screen (Settings shows its tab); photos=1: the screensaver.
-  snprintf(path, sizeof path, "/?page=%s%s%s&wifi=1&games=1&photos=1%s", name, strcmp(name, "radar") ? "" : "&radar=0",
-           strcmp(name, "music") ? (strcmp(name, "logs") ? "" : "&lines=1") : pls ? "&np=1&list=playlists" : "&np=1", q);
+  // wifi=1: this client has the Wi-Fi screen (Settings shows its tab); photos=1: the screensaver;
+  // glow=1: it adds the look's glow (glow.c);
+  // space=1: it draws the Space page's scene (space.c); looks=1: Settings' font list; viz=1: the visualizer.
+  snprintf(path, sizeof path, "/?page=%s%s%s&wifi=1&games=1&photos=1&space=1&looks=1%s%s", name, strcmp(name, "radar") ? "" : "&radar=0",
+           strcmp(name, "music") ? (strcmp(name, "logs") ? "" : "&lines=1") : pls ? "&np=1&viz=1&list=playlists" : "&np=1&viz=1", skin_in(q)->glow ? "&glow=1" : "", q);
   size_t n;
   uint8_t *png;
   char inm[24] = "";
@@ -1003,7 +1109,11 @@ static int fetch_page(const char *name) {
     png = http_get(path, &n);
     req_inm = NULL;
   }
-  if (!png && resp_304) {  // the page on hand is still current
+  char tag[24];
+  snprintf(tag, sizeof tag, "%s", resp_etag);
+  int same = resp_304;
+  if (png || same) layout_check(name);
+  if (!png && same) {  // the page on hand is still current
     pthread_mutex_lock(&mu);
     page_t *p = page_slot(name);
     if (p->png) p->at = now_s(), p->retry = 0;
@@ -1011,8 +1121,6 @@ static int fetch_page(const char *name) {
     return 0;
   }
   if (!png) return -1;
-  char tag[24];
-  snprintf(tag, sizeof tag, "%s", resp_etag);
   int w, h, c;
   uint8_t *rgb = stbi_load_from_memory(png, (int)n, &w, &h, &c, 3);  // also proves the PNG whole
   if (!rgb) return free(png), logf_("%s: png decode failed (%zu bytes)", name, n), -1;
@@ -1023,13 +1131,38 @@ static int fetch_page(const char *name) {
   if (!hot) free(rgb), rgb = NULL;
   p->png = png, p->pnglen = n;
   p->rgb = rgb, p->w = w, p->h = h, p->at = now_s(), p->retry = 0, p->gen++;
-  settings_sync(p);
+  p->look = skin_in(q), p->lit = 0;
+  page_light(p);
   snprintf(p->etag, sizeof p->etag, "%s", tag);
   pthread_mutex_unlock(&mu);
   return 0;
 }
 
 static uint8_t *get_png(const char *path, int want_c, int *w, int *h);
+
+// What draw() puts over the picture bg, and in a look that glows the light it throws on the box around
+// it. bg is bw wide with its first pixel at bx, by; the box lies within it. Main thread.
+static void lit(const uint8_t *bg, int bw, int bx, int by, int x, int y, int w, int h, void (*draw)(const void *), const void *arg) {
+  uint32_t *px = skin->glow && w > 0 && h > 0 ? calloc((size_t)w * h, sizeof *px) : NULL;
+  uint8_t *src = px ? calloc((size_t)w * h, 6) : NULL, *dst = src ? src + (size_t)w * h * 3 : NULL;
+  if (src) {
+    ov.px = px, ov.x = x, ov.y = y, ov.w = w, ov.h = h;
+    draw(arg);
+    ov.px = NULL;
+    const struct fb_var_screeninfo *v = &fb.v;
+    int rs = g2d_swizzle > 0 ? 8 : v->red.offset, gs = g2d_swizzle > 0 ? 16 : v->green.offset, bs = g2d_swizzle > 0 ? 24 : v->blue.offset;
+    for (size_t i = 0; i < (size_t)w * h; i++) src[i * 3] = px[i] >> rs, src[i * 3 + 1] = px[i] >> gs, src[i * 3 + 2] = px[i] >> bs;
+    for (int j = 0; j < h; j++) memcpy(dst + (size_t)j * w * 3, bg + ((size_t)(y - by + j) * bw + x - bx) * 3, (size_t)w * 3);
+    glow_add(dst, src, w, h, NULL, 0);
+    const uint8_t *s = dst;
+    for (int j = 0; j < h; j++)
+      for (int i = 0; i < w; i++, s += 3) plot(x + i, y + j, pack(s[0], s[1], s[2]));
+  }
+  ov.done = src != NULL;
+  free(src), free(px);
+  draw(arg);
+  ov.done = 0;
+}
 
 // ---------------------------------------------------------------- Logs page lines
 // The device draws the log itself so it can scroll: /logs.txt (POSTed the same body as the
@@ -1055,7 +1188,11 @@ static void hexcol(const char *h, uint8_t *c) {
 
 static void logs_lines_fetch(const char *body, size_t bl) {
   size_t n;
-  char *r = (char *)http_req(host, port, "/logs.txt", body, bl, &n, 15);
+  char path[sizeof settings_q + 16];
+  pthread_mutex_lock(&mu);
+  snprintf(path, sizeof path, "/logs.txt?v=2%s", settings_q);  // the colors go with the font
+  pthread_mutex_unlock(&mu);
+  char *r = (char *)http_req(host, port, path, body, bl, &n, 15);
   if (!r) return;
   r = realloc(r, n + 1), r[n] = 0;
   int bx = 0, by = 0, bw = 0, bh = 0, rowh = 0, cw = 0, ch = 0, k = 0;
@@ -1095,14 +1232,19 @@ static void logs_lines_fetch(const char *body, size_t bl) {
 }
 
 // Draw the log at scroll offset `scroll` over the page's own pixels (call with mu held).
+typedef struct { const uint8_t *rgb; int pw, scroll; } lg_arg_t;
+static void logs_draw(const void *arg);
 static void logs_paint(const uint8_t *rgb, int pw, int scroll) {
   if (!lg.w || !rgb) return;
   for (int y = 0; y < lg.h; y++) {
     const uint8_t *s = rgb + ((size_t)(lg.y + y) * pw + lg.x) * 3;
     for (int x = 0; x < lg.w; x++, s += 3) plot(lg.x + x, lg.y + y, pack(s[0], s[1], s[2]));
   }
-  if (!lg.glyphs || !lg.n) return;
-  int cols = (lg.w - 14) / lg.cw;
+  if (lg.glyphs && lg.n) lit(rgb, pw, 0, 0, lg.x, lg.y, lg.w, lg.h, logs_draw, &(lg_arg_t){rgb, pw, scroll});
+}
+static void logs_draw(const void *arg) {
+  const uint8_t *rgb = ((const lg_arg_t *)arg)->rgb;
+  int pw = ((const lg_arg_t *)arg)->pw, scroll = ((const lg_arg_t *)arg)->scroll, cols = (lg.w - 14) / lg.cw;
   for (int i = scroll / lg.rowh; i < lg.n && i * lg.rowh - scroll < lg.h; i++) {
     int ty = lg.y + i * lg.rowh - scroll + (lg.rowh - lg.ch) / 2;
     const unsigned char *t = (const unsigned char *)lg.line[i];
@@ -1156,6 +1298,8 @@ static struct {
   int np_playing, pg_playing, np_prog, np_dur, pg_set;
   double np_at, np_due;
   int bx, by, bw, bh, cx, cy;  // bar box; clock left x and baseline
+  int vk, vx, vy, vw, vh, kw, kh;  // the look's visualizer: kind (viz.h) and box; its slider's handle
+  const skin_t *look;  // the look all this is for
   uint8_t fillc[3], pausedc[3];
   char digits_path[120];
   uint8_t *digits;  // RGBA sprite, dw x dh
@@ -1177,13 +1321,17 @@ static int hexrgb(const char *h, uint8_t *c) {
 // from_page: called right after the Music page was fetched (so the page matches this state).
 static void list_fetch(int from_page) {
   size_t n;
+  char path[sizeof settings_q + 48];
   pthread_mutex_lock(&mu);
   int mode = list_mode;
+  snprintf(path, sizeof path, "/music/list.txt?v=2%s%s", mode ? "&mode=playlists" : "", settings_q);  // the bar and clock go with the look
+  const skin_t *look = skin_in(settings_q);
   pthread_mutex_unlock(&mu);
-  char *b = (char *)http_get(mode ? "/music/list.txt?v=2&mode=playlists" : "/music/list.txt?v=2", &n);
+  char *b = (char *)http_get(path, &n);
   if (!b) return;
   b = realloc(b, n + 1);
   b[n] = 0;
+  int viz[5] = {0}, knob[2] = {0};
   int box[6] = {0}, head[4] = {0}, rows = 0, cur = -1, ok = 0;
   char id[48] = "", tile[200] = "", pick[200] = "", c1[8] = "", c2[8] = "", c3[8] = "";
   char np_id[48] = "-", f1[8] = "", f2[8] = "", dpath[120] = "";
@@ -1199,6 +1347,8 @@ static void list_fetch(int from_page) {
     else if (!strncmp(line, "np ", 3)) has_np = sscanf(line + 3, "%47s %d %d %d", np_id, &np_playing, &np_prog, &np_dur) == 4;
     else if (!strncmp(line, "bar ", 4)) sscanf(line + 4, "%d %d %d %d %7s %7s", &bar[0], &bar[1], &bar[2], &bar[3], f1, f2);
     else if (!strncmp(line, "clock ", 6)) sscanf(line + 6, "%d %d", &clk[0], &clk[1]);
+    else if (!strncmp(line, "viz ", 4)) sscanf(line + 4, "%d %d %d %d %d", &viz[0], &viz[1], &viz[2], &viz[3], &viz[4]);
+    else if (!strncmp(line, "knob ", 5)) sscanf(line + 5, "%d %d", &knob[0], &knob[1]);
     else if (!strncmp(line, "digits ", 7))
       ndg = sscanf(line + 7, "%119s %d %d %d %d %d %d %d %d %d %d %d %d %d", dpath, &dg[0], &dg[1], &dg[2], &dg[3], &dg[4], &dg[5],
                    &dg[6], &dg[7], &dg[8], &dg[9], &dg[10], &dg[11], &dg[12]);
@@ -1215,10 +1365,14 @@ static void list_fetch(int from_page) {
     if (changed) lst.npgen++;
     if (bar[2] > 0 && bar[1] + bar[3] <= LH && bar[0] + bar[2] <= LW && bar[0] >= 0 && bar[1] >= 0)
       lst.bx = bar[0], lst.by = bar[1], lst.bw = bar[2], lst.bh = bar[3], hexrgb(f1, lst.fillc), hexrgb(f2, lst.pausedc);
-    lst.cx = clk[0], lst.cy = clk[1];
+    lst.cx = clk[0], lst.cy = clk[1], lst.look = look;
+    int fits = viz[1] >= 0 && viz[2] >= 0 && viz[3] >= 40 && viz[4] >= 20 && viz[1] + viz[3] <= LW && viz[2] + viz[4] <= LH;
+    lst.vk = fits ? viz[0] : 0, lst.vx = viz[1], lst.vy = viz[2], lst.vw = viz[3], lst.vh = viz[4];
+    int ok_knob = knob[0] > 8 && knob[1] > 8 && knob[0] < lst.bw / 2 && knob[1] < 60 && lst.by >= knob[1];
+    lst.kw = ok_knob ? knob[0] : 0, lst.kh = ok_knob ? knob[1] : 0;
     if (ndg == 14 && strcmp(dpath, lst.digits_path)) {  // fetched by the fetch thread (job 7)
       snprintf(lst.digits_path, sizeof lst.digits_path, "%s", dpath);
-      free(lst.digits), lst.digits = NULL;
+      free(lst.digits), lst.digits = NULL, lst.np_due = 0;
       lst.dh = dg[0], lst.dbase = dg[1];
       for (int i = 0; i < 11; i++) lst.dcw[i] = dg[2 + i];
     }
@@ -1270,10 +1424,11 @@ static void list_tile_fetch(int t) {
   pthread_mutex_lock(&mu);
   snprintf(path, sizeof path, "%s&t=%d%s", lst.tile, t, lst.q);
   snprintf(id, sizeof id, "%s", lst.id);
-  int want_w = lst.w, want_h = lst.rowh * lst.per;
+  int want_w = lst.w, want_h = lst.rowh * lst.per, glow = lst.look && lst.look->glow;
   pthread_mutex_unlock(&mu);
   int w, h;
   uint8_t *img = get_png(path, 3, &w, &h);
+  if (img && glow) glow_add(img, img, w, h, NULL, 0);
   pthread_mutex_lock(&mu);
   if (!img || w != want_w || h != want_h || strcmp(id, lst.id)) {
     if (img && strcmp(id, lst.id) == 0) logf_("list tile %d: %dx%d, expected %dx%d", t, w, h, want_w, want_h);
@@ -1354,6 +1509,7 @@ static int np_pos(double t) {
 
 // Copy a box of the page back to the screen (erases what the device drew there).
 static void restore(const page_t *p, int x0, int y0, int w, int h) {
+  if (ov.px || ov.done) return;  // only what is drawn
   for (int y = y0; y < y0 + h && y < p->h; y++)
     for (int x = x0; x < x0 + w && x < p->w; x++) {
       const uint8_t *s = p->rgb + ((size_t)y * p->w + x) * 3;
@@ -1361,16 +1517,39 @@ static void restore(const page_t *p, int x0, int y0, int w, int h) {
     }
 }
 
+// A slider's handle instead of the fill (handle() in winamp.mjs).
+static void knob_paint(const page_t *p, int pos_ms) {
+  static const uint8_t C[4][3] = {{180, 184, 202}, {242, 244, 251}, {86, 90, 114}, {28, 30, 46}};
+  int w = lst.kw, h = lst.kh, x0 = lst.bx + (int)((long long)(lst.bw - w) * pos_ms / lst.np_dur), y0 = lst.by + (lst.bh - h) / 2;
+  restore(p, lst.bx - 2, y0 - 1, lst.bw + 4, h + 2);
+  for (int y = 0; y < h; y++)
+    for (int x = 0; x < w; x++) {
+      int lo = x >= w - 2 || y >= h - 2, hi = x < 2 || y < 2, in = y >= 7 && y < h - 7 && (x == w / 2 - 5 || x == w / 2 - 4 || x == w / 2 + 3 || x == w / 2 + 4);
+      const uint8_t *c = C[hi && !(lo && x + y >= w) ? 1 : lo ? 2 : in ? 2 : 0];
+      plot(x0 + x, y0 + y, pack(c[0], c[1], c[2]));
+    }
+}
 // Progress bar fill and elapsed time at position pos_ms over the page p (call with mu held).
+typedef struct { const page_t *p; int pos; } np_arg_t;
+static void np_draw(const void *arg);
 static void np_paint(const page_t *p, int pos_ms) {
+  int x0 = lst.bx - 28 > 0 ? lst.bx - 28 : 0, y0 = lst.by - 24 > 0 ? lst.by - 24 : 0, x1 = lst.bx + lst.bw + 28, y1 = lst.cy + 24;
+  if (y1 < lst.by + lst.bh + 24) y1 = lst.by + lst.bh + 24;
+  if (lst.vk && lst.vy + lst.vh <= lst.by && y0 < lst.vy + lst.vh) y0 = lst.vy + lst.vh;  // not over the visualizer
+  if (p->rgb) lit(p->rgb, p->w, 0, 0, x0, y0, (x1 < p->w ? x1 : p->w) - x0, (y1 < p->h ? y1 : p->h) - y0, np_draw, &(np_arg_t){p, pos_ms});
+}
+static void np_draw(const void *arg) {
+  const page_t *p = ((const np_arg_t *)arg)->p;
+  int pos_ms = ((const np_arg_t *)arg)->pos;
   if (!lst.bw || !p->rgb || strcmp(lst.np_id, "-") == 0 || lst.np_dur <= 0) return;
-  restore(p, lst.bx, lst.by, lst.bw, lst.bh);
-  int fw = (int)((long long)lst.bw * pos_ms / lst.np_dur), r = lst.bh / 2;
+  if (lst.kw) knob_paint(p, pos_ms);
+  else restore(p, lst.bx, lst.by, lst.bw, lst.bh);
+  int fw = (int)((long long)lst.bw * pos_ms / lst.np_dur), r = skin->max_r && skin->max_r < 4 ? 0 : lst.bh / 2;
   if (fw > 0 && fw < lst.bh) fw = lst.bh;
   const uint8_t *c = lst.np_playing ? lst.fillc : lst.pausedc;
-  for (int y = 0; y < lst.bh; y++) {  // rounded ends
+  for (int y = 0; y < lst.bh && !lst.kw; y++) {  // rounded ends
     double dy = y + 0.5 - lst.bh / 2.0;
-    int in = r - (int)(sqrt((double)r * r - dy * dy) + 0.5);
+    int in = r ? r - (int)(sqrt((double)r * r - dy * dy) + 0.5) : 0;
     for (int x = in; x < fw - in; x++) plot(lst.bx + x, lst.by + y, pack(c[0], c[1], c[2]));
   }
   if (!lst.digits || !lst.dh) return;
@@ -1395,6 +1574,69 @@ static void np_paint(const page_t *p, int pos_ms) {
   }
 }
 
+// ---------------------------------------------------------------- the visualizer (viz.c)
+#include "viz.h"
+static struct {  // main thread
+  uint32_t *px, *bg;
+  int on, rest, kind, mode, x, y, w, h, pos, dur, playing, frames;
+  unsigned gen;  // the page bg is from
+  char id[48];
+  double due, at, busy;
+} vz;
+static void viz_off(void) { free(vz.px), free(vz.bg), memset(&vz, 0, sizeof vz); }
+static void viz_look(const page_t *p, double t) {  // is there one on this page, and for what; call with mu held
+  int on = lst.vk && lst.look == p->look && lst.np_dur > 0 && strcmp(lst.np_id, "-") && lst.vx + lst.vw <= p->w && lst.vy + lst.vh <= p->h;
+  if (!on) { if (vz.px) viz_off(); return; }
+  if (!vz.on || vz.gen != p->gen || vz.x != lst.vx || vz.y != lst.vy || vz.w != lst.vw || vz.h != lst.vh) {
+    size_t n = (size_t)lst.vw * lst.vh * 4;
+    if (vz.w != lst.vw || vz.h != lst.vh || !vz.px) free(vz.px), free(vz.bg), vz.px = malloc(n), vz.bg = malloc(n);
+    if (!vz.px || !vz.bg) return viz_off();
+    vz.on = 1, vz.kind = lst.vk, vz.x = lst.vx, vz.y = lst.vy, vz.w = lst.vw, vz.h = lst.vh, vz.gen = p->gen, vz.rest = 0;
+    for (int y = 0; y < vz.h; y++) {
+      const uint8_t *s = p->rgb + ((size_t)(vz.y + y) * p->w + vz.x) * 3;
+      for (int x = 0; x < vz.w; x++, s += 3) vz.bg[y * vz.w + x] = (uint32_t)s[0] << 16 | (uint32_t)s[1] << 8 | s[2];
+    }
+    const char *q = strstr(settings_q, "&vmode=");
+    vz.mode = q && q[7] >= '0' && q[7] < '0' + VIZ_MODES ? q[7] - '0' : 0;
+  }
+  snprintf(vz.id, sizeof vz.id, "%s", lst.np_id);
+  static int demo = -1;  // to see it move with nothing playing: touch /tmp/viz_demo, restart the client
+  if (demo < 0) demo = !access("/tmp/viz_demo", F_OK);
+  vz.pos = np_pos(t), vz.dur = lst.np_dur;
+  if (demo) vz.pos = (int)fmod(t * 1000, vz.dur);
+  if ((lst.np_playing || demo) != vz.playing) vz.playing = lst.np_playing || demo, vz.rest = 0;
+}
+static void viz_show(void) {  // the next frame, straight to the screen
+  double t = now_s();
+  if (!vz.on || vz.rest || t < vz.due) return;
+  vz.due = t + 0.030;
+  viz_song(vz.id);
+  static const uint8_t bright[3] = {0, 255, 0};
+  vz.rest = !viz_frame(vz.px, vz.bg, vz.w, vz.h, vz.kind, vz.mode, skin->light ? bright : ACC, vz.pos, vz.dur, vz.playing, t);
+  for (int y = 0; y < vz.h; y++)
+    for (int x = 0; x < vz.w; x++) {
+      uint32_t c = vz.px[y * vz.w + x];
+      plot(vz.x + x, vz.y + y, pack(c >> 16, c >> 8, c));
+    }
+  vz.busy += now_s() - t;
+  if (fb.rot == 0) present_rect[0] = vz.x, present_rect[1] = vz.y, present_rect[2] = vz.w, present_rect[3] = vz.h;
+  present();
+  if (!vz.frames++) vz.at = t;
+  if (vz.frames == 301) logf_("visualizer: %.1f fps, %.1f ms drawing", 300 / (now_s() - vz.at), vz.busy / 301 * 1000), vz.frames = 0, vz.busy = 0;
+}
+static int viz_tap(int x, int y) {  // the next style
+  if (!vz.on || vz.kind != VIZ_FULL || x < vz.x || y < vz.y || x >= vz.x + vz.w || y >= vz.y + vz.h) return 0;
+  char kv[16];
+  vz.mode = (vz.mode + 1) % VIZ_MODES, vz.rest = 0, vz.due = 0;
+  snprintf(kv, sizeof kv, "vmode=%d", vz.mode);
+  pthread_mutex_lock(&mu);
+  int same = !strcmp(lst.q, settings_q);
+  if (settings_put(kv)) settings_save();
+  if (same) snprintf(lst.q, sizeof lst.q, "%s", settings_q);  // the list's tiles are still good
+  pthread_mutex_unlock(&mu);
+  return 1;
+}
+
 // ---------------------------------------------------------------- launch pad
 // A tap on a Launch tile goes straight to the Mac's helper (GET /run?id=ID&key=...); the tile
 // tints while it is sent, then green (ran) or red (failed). Guarded by mu.
@@ -1417,10 +1659,10 @@ static void tint(const page_t *p, int x0, int y0, int w, int h, int r, const uin
 }
 
 static void lp_paint(const page_t *p) {  // call with mu held
-  static const uint8_t blue[3] = {74, 168, 255}, green[3] = {52, 211, 153}, red[3] = {248, 113, 113};
+  static const uint8_t green[3] = {52, 211, 153}, red[3] = {248, 113, 113};
   if (!p->rgb || lp.w <= 0) return;
   if (lp.state == 0) restore(p, lp.x, lp.y, lp.w, lp.h);
-  else tint(p, lp.x, lp.y, lp.w, lp.h, lp.w < 120 ? lp.w * 9 / 40 : 20, lp.state == 1 ? blue : lp.state == 2 ? green : red, lp.state == 1 ? 90 : 130);
+  else tint(p, lp.x, lp.y, lp.w, lp.h, lp.w < 120 ? lp.w * 9 / 40 : 20, lp.state == 1 ? ACC : lp.state == 2 ? green : red, lp.state == 1 ? 90 : 130);
 }
 
 static void launch_send(void) {
@@ -1529,6 +1771,61 @@ static uint8_t *get_png(const char *path, int want_c, int *w, int *h) {
   free(png);
   if (!img) logf_("%s: png decode failed", path);
   return img;
+}
+
+// Fetch the font list if the one on hand is in another look.
+static int fonts_due(void) {  // call with mu held
+  const void *sk = skin_in(settings_q);
+  return fl.n && fl.of != sk && fl.next_of != sk;
+}
+static void fonts_fetch(void) {
+  char path[48];
+  int w, h;
+  pthread_mutex_lock(&mu);
+  const skin_t *sk = skin_in(settings_q);
+  pthread_mutex_unlock(&mu);
+  snprintf(path, sizeof path, "/fonts.png?skin=%s", sk->font);
+  uint8_t *img = get_png(path, 3, &w, &h);
+  pthread_mutex_lock(&mu);
+  if (img && w == 2 * fl.w && h == fl.n * fl.rowh) free(fl.next), fl.next = img, fl.next_of = sk, fl.gen++;
+  else free(img), logf_("fonts: no list"), fl.retry = now_s() + 5;
+  pthread_mutex_unlock(&mu);
+}
+static int fonts_picked(void) {  // the row of the font in use, -1 in a look with its own; call with mu held
+  if (skin_in(settings_q) != SKIN) return -1;
+  const char *q = strstr(settings_q, "&font=");
+  for (int i = 0; q && i < fl.n; i++)
+    if (strlen(fl.id[i]) == strcspn(q + 6, "&") && !strncmp(q + 6, fl.id[i], strlen(fl.id[i]))) return i;
+  return 0;
+}
+static int fonts_home(void) {  // where the list opens: the picked row in the middle; call with mu held
+  int at = fonts_picked() * fl.rowh - (fl.h - fl.rowh) / 2, max = fl.n * fl.rowh - fl.h;
+  return at > max ? (max > 0 ? max : 0) : at < 0 ? 0 : at;
+}
+static void fonts_paint(const page_t *p, int scroll) {  // call with mu held
+  if (fl.next && fl.next_of == p->look) {  // the other one stays: going back needs no fetch
+    uint8_t *img = fl.img;
+    const void *of = fl.of;
+    fl.img = fl.next, fl.of = fl.next_of, fl.next = img, fl.next_of = of;
+  }
+  if (!fl.img || fl.of != p->look) return;  // its page is still on the way
+  int total = fl.n * fl.rowh, picked = fonts_picked();
+  for (int y = 0; y < fl.h && scroll + y < total; y++) {
+    const uint8_t *s = fl.img + ((size_t)(scroll + y) * 2 * fl.w + ((scroll + y) / fl.rowh == picked ? fl.w : 0)) * 3;
+    for (int x = 0; x < fl.w; x++, s += 3) plot(fl.x + x, fl.y + y, pack(s[0], s[1], s[2]));
+  }
+  if (total > fl.h) {  // scrollbar
+    int bh = fl.h * fl.h / total, by = 2 + (int)((long long)(fl.h - 4 - bh) * scroll / (total - fl.h));
+    const uint8_t *c = ((const skin_t *)p->look)->faint;
+    fill(fl.x + fl.w - 6, fl.y + by, 4, bh, c[0], c[1], c[2]);
+  }
+}
+// A font or look was picked: every stored page, the radar labels and the list are now stale.
+static void look_changed(void) {  // call with mu held
+  for (int i = 0; i < npages; i++) pages[i].at = 0, pages[i].retry = 0;
+  rad.at = 0, rad.retry = 0, fl.retry = 0;
+  kick = 1;
+  pthread_cond_signal(&wake);
 }
 
 // RGBA overlay -> RLE over a palette (0 = transparent). NULL if it has > 255 colors.
@@ -1652,7 +1949,22 @@ static void radar_fetch(void) {
   logf_("radar: %d frames (%d new) in %.1fs", nf, fetched, now_s() - t0);
 }
 
+// The rain's colors as a 1993 screen had them: the nearest of the sixteen, there or not.
+static void sixteen(const uint8_t in[256][4], uint8_t out[256][4]) {
+  static const uint8_t V[16][3] = {{0, 0, 0}, {128, 0, 0}, {0, 128, 0}, {128, 128, 0}, {0, 0, 128}, {128, 0, 128}, {0, 128, 128}, {192, 192, 192}, {128, 128, 128}, {255, 0, 0}, {0, 255, 0}, {255, 255, 0}, {0, 0, 255}, {255, 0, 255}, {0, 255, 255}, {255, 255, 255}};
+  for (int i = 0; i < 256; i++) {
+    int best = 1 << 30;
+    for (int k = 0; k < 16; k++) {
+      int d = 0;
+      for (int c = 0; c < 3; c++) d += (in[i][c] - V[k][c]) * (in[i][c] - V[k][c]);
+      if (d < best) best = d, memcpy(out[i], V[k], 3);
+    }
+    out[i][3] = in[i][3] > 90 ? 255 : 0;
+  }
+}
+
 // Paint radar frame i (call with mu held): the frame, its time label and a progress bar.
+static void radar_time(const void *arg);
 static void radar_paint(int i) {
   if (i < 0 || i >= rad.n || !rad.fr[i].rgb || !rad.base) return;
   const int *g = rad.g;
@@ -1660,21 +1972,36 @@ static void radar_paint(int i) {
   if (!rad.scratch) return;
   if (rad.scratch_of != i) {  // basemap + this frame's overlay
     const rframe_t *fr = &rad.fr[i];
+    uint8_t vga[256][4];
+    if (skin->light) sixteen(fr->pal, vga);
     for (int y = 0; y < g[3]; y++) {
+      if (skin->light && y & 1) {  // its pixels are two by two of ours
+        memcpy(rad.scratch + (size_t)y * g[2] * 3, rad.scratch + (size_t)(y - 1) * g[2] * 3, (size_t)g[2] * 3);
+        continue;
+      }
       const uint8_t *r = fr->rgb + fr->rows[y];
       uint8_t *o = rad.scratch + (size_t)y * g[2] * 3;
       const uint8_t *b = rad.base + (size_t)y * g[2] * 3;
+      uint8_t *m = skin->tube ? o : (uint8_t *)b;
       for (int x = 0; x < g[2];) {
         int run = r[0], idx = r[1];
         r += 2;
-        if (!idx) memcpy(o + x * 3, b + x * 3, (size_t)run * 3);
+        if (skin->tube)  // the map in green, the rain in its own colors
+          for (int k = x * 3; k < (x + run) * 3; k += 3) {
+            uint32_t c = tube_lut[0][LUMA(b[k], b[k + 1], b[k + 2])];
+            m[k] = c >> 16, m[k + 1] = c >> 8 & 255, m[k + 2] = c & 255;
+          }
+        if (!idx) memcpy(o + x * 3, m + x * 3, (size_t)run * 3);
         else {
-          const uint8_t *c = fr->pal[idx];
+          const uint8_t *c = skin->light ? vga[idx] : fr->pal[idx];
           for (int k = x; k < x + run; k++)
-            for (int ch = 0; ch < 3; ch++) o[k * 3 + ch] = (uint8_t)((b[k * 3 + ch] * (255 - c[3]) + c[ch] * c[3] + 127) / 255);
+            if (skin->light && !m[k * 3 + 2]) memcpy(o + k * 3, m + k * 3, 3);  // towns and roads (no blue in them) stay on top
+            else for (int ch = 0; ch < 3; ch++) o[k * 3 + ch] = (uint8_t)((m[k * 3 + ch] * (255 - c[3]) + c[ch] * c[3] + 127) / 255);
         }
         x += run;
       }
+      for (int x = 0; skin->light && x + 1 < g[2]; x += 2) memcpy(o + (x + 1) * 3, o + x * 3, 3);
+      for (int x = 0; skin->tube && y % 3 == (301 - g[1]) % 3 && x < g[2] * 3; x++) o[x] = (uint8_t)(o[x] * 169 >> 8);  // its scan lines
     }
     rad.scratch_of = i;
   }
@@ -1689,6 +2016,12 @@ static void radar_paint(int i) {
     const uint8_t *row = f + (size_t)y * g[2] * 3;
     for (int x = in; x < g[2] - in; x++) plot(g[0] + x, g[1] + y, pack(row[x * 3], row[x * 3 + 1], row[x * 3 + 2]));
   }
+  int ty = g[1] + g[3] - rad.lh - 60, tw = (rad.lw ? rad.lw : 200) + 60;
+  if (ty < g[1]) ty = g[1];
+  lit(rad.scratch, g[2], g[0], g[1], g[0], ty, tw < g[2] ? tw : g[2], g[1] + g[3] - ty, radar_time, &i);
+}
+static void radar_time(const void *arg) {  // which frame it is, over the map
+  const int *g = rad.g, i = *(const int *)arg;
   int lx = g[0] + 14, ly = g[1] + g[3] - rad.lh - 30;  // bottom left: open country SE of San Antonio
   if (rad.labels) {
     const uint8_t *L = rad.labels + (size_t)i * rad.lw * rad.lh * 4;
@@ -1703,13 +2036,14 @@ static void radar_paint(int i) {
   }
   int bw = rad.lw ? rad.lw - 4 : 196, bx = lx + 2, seg = (bw - 4 * (rad.n - 1)) / rad.n;
   for (int k = 0; k < rad.n; k++) {
-    int on = k == i, past = k < i;
-    fill(bx + k * (seg + 4), g[1] + g[3] - 20, seg, 6, on ? 74 : past ? 44 : 34, on ? 168 : past ? 84 : 44, on ? 255 : past ? 140 : 64);
+    const uint8_t *c = k == i ? ACC : k < i ? skin->past : skin->next;
+    fill(bx + k * (seg + 4), g[1] + g[3] - 20, seg, 6, c[0], c[1], c[2]);
   }
 }
 
+#include "space.c"
+
 // ---------------------------------------------------------------- fetch thread
-static pthread_cond_t wake = PTHREAD_COND_INITIALIZER;
 static int bad;  // the page on screen could not be fetched
 
 static int saver_on;  // the screensaver is up (guarded by mu)
@@ -1733,7 +2067,9 @@ static void run_game(const char *name) {
   pthread_mutex_lock(&mu);
   for (int i = 0; i < npages; i++) free(pages[i].rgb), pages[i].rgb = NULL;  // the PNGs stay
   free(rad.scratch), rad.scratch = NULL, rad.scratch_of = -1;  // the small RLE frames stay
+  free(fl.img), free(fl.next), fl.img = fl.next = NULL, fl.of = fl.next_of = NULL;
   pthread_mutex_unlock(&mu);
+  space_free();
   pthread_mutex_lock(&mu);
   in_game = 1;
   pthread_mutex_unlock(&mu);
@@ -1764,7 +2100,7 @@ static void *fetcher(void *arg) {
   double layout_at = now_s() + (ntaps ? 600 : 2), prefetch_at = 0;  // no layout = no taps work: try again at once
   for (;;) {
     char cur[24], other[24] = "";
-    int job = 0, tile = -1;  // 1 page on screen, 2 radar, 3 prefetch another page, 4 layout, 5 act, 6 list tile
+    int job = 0, tile = -1, sps = 0;  // 1 page on screen, 2 radar, 3 prefetch another page, 4 layout, 5 act, 6 list tile
     pthread_mutex_lock(&mu);
     while (!job) {
       double t = now_s();
@@ -1777,7 +2113,9 @@ static void *fetcher(void *arg) {
       else if (*pending_act) job = 5;
       else if (*pending_launch) job = 9;
       else if (*pending_move) job = 10;
+      else if (!strcmp(cur, "settings") && fonts_due() && t >= fl.retry) job = 13;  // first: shown together with the page
       else if (kick || (t >= p->retry && (!p->png || t - p->at >= page_refresh(cur)))) job = 1;
+      else if (!strcmp(cur, "space") && (sps = space_step(t))) job = 12;
       else if (!strcmp(cur, "music") && (tile = list_missing_tile()) >= 0) job = 6;
       else if (!strcmp(cur, "music") && *lst.digits_path && !lst.digits && t >= lst.np_due) job = 7;
       else if (!strcmp(cur, "music") && p->rgb && t >= lst.np_due) job = 8;
@@ -1802,7 +2140,7 @@ static void *fetcher(void *arg) {
     }
     char act[sizeof pending_act] = "";
     if (job == 5) snprintf(act, sizeof act, "%s", pending_act), pending_act[0] = 0;
-    else if (job != 9 && job != 10) kick = 0;
+    else if (job != 9 && job != 10 && job != 13) kick = 0;
     pthread_mutex_unlock(&mu);
 
     if (job == 5) {  // e.g. Spotify play/pause: send it, then refresh the page it came from
@@ -1848,8 +2186,10 @@ static void *fetcher(void *arg) {
       int stale = 0;  // pages emptied by a setting change (font): refill them back to back
       pthread_mutex_lock(&mu);
       for (int i = 0; i < npages; i++) stale |= pages[i].png && pages[i].at == 0;
+      int list = !strcmp(other, "settings") && fonts_due();
       pthread_mutex_unlock(&mu);
       prefetch_at = now_s() + (stale ? 0.2 : 8);
+      if (list) fonts_fetch();
       if (fetch_page(other)) {
         pthread_mutex_lock(&mu);
         page_slot(other)->retry = now_s() + 30;
@@ -1867,6 +2207,11 @@ static void *fetcher(void *arg) {
       continue;
     } else if (job == 11) {
       usage_fetch();
+    } else if (job == 13) {
+      fonts_fetch();
+      continue;
+    } else if (job == 12) {
+      space_fetch(sps);
     } else if (job == 7) {
       digits_fetch();
     } else if (job == 8) {  // poll the player (cheap) instead of redrawing the page
@@ -1949,7 +2294,7 @@ int main(int argc, char **argv) {
   if (!pthread_create(&pw, NULL, pwr_watch, NULL)) pthread_detach(pw);
 
   char page[24] = "weather", back_page[24] = "weather";  // back_page: where the cog returns from Settings
-  unsigned shown_gen = 0, shown_rgen = 0, shown_lgen = 0, shown_npgen = 0, shown_lggen = 0;
+  unsigned shown_gen = 0, shown_rgen = 0, shown_lgen = 0, shown_npgen = 0, shown_lggen = 0, shown_flgen = 0;
   int shown_np = -1;  // progress shown: seconds * 4096 + bar pixels
   int shown_lp = 0;   // launch tile flash state on screen
   // Launch tile drag: armed on touch-down over a tile; lifted after a 0.5 s hold.
@@ -1974,8 +2319,9 @@ int main(int argc, char **argv) {
     page_t *p = page_slot(page);
     page_hot(p, t);
     int on_radar = !strcmp(page, "radar"), on_music = !strcmp(page, "music"), on_launch = !strcmp(page, "launch");
-    int on_logs = !strcmp(page, "logs");
+    int on_logs = !strcmp(page, "logs"), on_space = !strcmp(page, "space"), on_fonts = !strcmp(page, "settings") && fl.n;
     int on_wifi = !strcmp(page, "wifi"), splash = !ever_shown && !on_wifi && (!p->rgb || splash_t() < SPLASH_MIN), wifi_bg = on_wifi && p->rgb && has_ip;
+    if (!splash && skin_use(skin_in(settings_q))) sk.pan_at = 0, rad.scratch_of = -1;
     if (t >= ip_check) {
       has_ip = net_has_ip(), ip_check = t + 1;
       if (has_ip) ip_seen = t;
@@ -2049,10 +2395,10 @@ int main(int argc, char **argv) {
         pthread_cond_signal(&wake);
       }
       ls.frame_t = t;
-    } else if (on_logs && lg.n) {  // the log scrolls with the same finger physics
+    } else if ((on_logs && lg.n) || on_fonts) {  // the log and the fonts scroll with the same finger physics
       double dt = ls.frame_t ? t - ls.frame_t : 0;
       if (dt > 0.1) dt = 0.1;
-      int gmax = lg.n * lg.rowh - lg.h;
+      int gmax = on_fonts ? fl.n * fl.rowh - fl.h : lg.n * lg.rowh - lg.h;
       if (gmax < 0) gmax = 0;
       if (ls.vel && !ls.dragging) {
         ls.pos += ls.vel * dt;
@@ -2108,10 +2454,13 @@ int main(int argc, char **argv) {
         radar_paint(rcur);
       }
       if (on_launch) lp_paint(p), shown_lp = lp.state;
+      if (on_space) space_bg(p->rgb, p->w, p->h), space_paint(1);
       if (on_logs) logs_paint(p->rgb, p->w, (int)ls.pos), ls.shown = (int)ls.pos, shown_lggen = lg.gen;
+      if (on_fonts) fonts_paint(p, (int)ls.pos), ls.shown = (int)ls.pos, shown_flgen = fl.gen;
       if (on_music) {
         list_paint((int)ls.pos), ls.shown = (int)ls.pos, shown_lgen = lst.gen;
         np_paint(p, np_pos(t)), shown_np = -1, shown_npgen = lst.npgen;
+        vz.rest = 0;
       }
       status_dot(bad);
       present();
@@ -2130,6 +2479,10 @@ int main(int argc, char **argv) {
       logs_paint(p->rgb, p->w, (int)ls.pos);
       present();
       ls.shown = (int)ls.pos, shown_lggen = lg.gen;
+    } else if (on_fonts && p->rgb && ((int)ls.pos != ls.shown || fl.gen != shown_flgen)) {
+      fonts_paint(p, (int)ls.pos);
+      present();
+      ls.shown = (int)ls.pos, shown_flgen = fl.gen;
     } else if (on_music && p->rgb) {
       int dirty = 0;
       if (lst.n && ((int)ls.pos != ls.shown || lst.gen != shown_lgen)) {
@@ -2159,10 +2512,9 @@ int main(int argc, char **argv) {
       if (nx > LW - dg.gw) nx = LW - dg.gw;
       if (ny > LH - dg.gh) ny = LH - dg.gh;
       if (nx != dg.gx || ny != dg.gy) {
-        static const uint8_t bg[3] = {11, 17, 32};
         int k[MAXT], n = launch_cells(k, MAXT);
         if (dg.gx >= 0) restore(p, dg.gx, dg.gy, dg.gw, dg.gh);
-        if (dg.from < n) tint(p, taps[k[dg.from]].x, taps[k[dg.from]].y, taps[k[dg.from]].w, taps[k[dg.from]].h, 0, bg, 170);
+        if (dg.from < n) tint(p, taps[k[dg.from]].x, taps[k[dg.from]].y, taps[k[dg.from]].w, taps[k[dg.from]].h, 0, BG0, 170);
         for (int y = 0; y < dg.gh; y++)
           for (int x = 0; x < dg.gw; x++) {
             const uint8_t *c = dg.cell + ((size_t)y * dg.gw + x) * 3;
@@ -2174,7 +2526,13 @@ int main(int argc, char **argv) {
     }
     int lx = lst.x, ly = lst.y, lw = lst.w, lh = lst.h, in_list = on_music && lst.n > 0;
     if (on_logs) lx = lg.x, ly = lg.y, lw = lg.w, lh = lg.h, in_list = lg.n > 0;
+    if (on_fonts) lx = fl.x, ly = fl.y, lw = fl.w, lh = fl.h, in_list = fl.img != NULL;
+    int scene = on_space && p->rgb && !need && !splash;
+    if (on_music && p->rgb && !splash && !need) viz_look(p, t);
+    else if (!on_music && vz.px) viz_off();
     pthread_mutex_unlock(&mu);
+    if (scene) space_frame();
+    if (on_music) viz_show();
 
     sd_check(sd);
     int wait_ms = splash ? (spl_drew ? 0 : 4) : on_wifi ? 80 : moving ? 16 : (on_music && lst.np_playing) || (on_launch && (lp.state || dg.armed)) ? 50 : 1000;
@@ -2182,6 +2540,11 @@ int main(int argc, char **argv) {
       int r = (int)((rnext - now_s()) * 1000);
       wait_ms = r < 0 ? 0 : r < wait_ms ? r : wait_ms;
     }
+    if (on_music && vz.on && !vz.rest) {
+      int r = (int)((vz.due - now_s()) * 1000) + 1;
+      wait_ms = r < 1 ? 1 : r < wait_ms ? r : wait_ms;
+    }
+    if (scene) wait_ms = 4;  // the pan waited for the screen; leave the fetch thread a moment
     if (touch_poll(wait_ms)) {
       int x = 0, y = 0, ev = touch_events(&x, &y);
       double tn = now_s();
@@ -2198,9 +2561,12 @@ int main(int argc, char **argv) {
         }
         if (r) continue;
       }
+      int took = ev && on_space ? space_touch(ev, x, y) : 0;
+      if (took == 2) need = 1;  // the page's own panel again
+      if (took) continue;
       int inside = in_list && x >= lx && x < lx + lw && y >= ly && y < ly + lh;
       pthread_mutex_lock(&mu);
-      int bx = lst.bx, bw = lst.bw, by = lst.by, bh = lst.bh, dur = lst.np_dur;
+      int bx = lst.bx + lst.kw / 2, bw = lst.bw - lst.kw, by = lst.by, bh = lst.bh, dur = lst.np_dur;  // a handle's middle
       pthread_mutex_unlock(&mu);
       int on_bar = on_music && bw > 0 && dur > 0 && x >= bx - 16 && x < bx + bw + 16 && y >= by - 26 && y < by + bh + 26;
       int bar_ms = bw > 0 ? (int)((long long)dur * (x < bx ? 0 : x > bx + bw ? bw : x - bx) / bw) : 0;
@@ -2276,7 +2642,12 @@ int main(int argc, char **argv) {
           int pick = ls.armed == 1;
           ls.armed = 0;
           pthread_mutex_lock(&mu);
-          int row = ((int)ls.pos + y - lst.y) / lst.rowh;
+          int row = on_music && lst.rowh ? ((int)ls.pos + y - lst.y) / lst.rowh : on_fonts ? ((int)ls.pos + y - fl.y) / fl.rowh : -1;
+          if (on_fonts && pick && row >= 0 && row < fl.n) {  // a font: the standard look in it
+            char kv[24];
+            snprintf(kv, sizeof kv, "font=%s", fl.id[row]);
+            if (settings_put(kv) | settings_put("skin=standard")) fl.gen++, look_changed(), settings_save();
+          }
           if (on_music && pick && lst.n && *lst.pick && row >= 0 && row < lst.n) {
             snprintf(pending_act, sizeof pending_act, "%s&i=%d", lst.pick, row);
             logf_("list pick %d (%s)", row, list_mode ? "playlist" : "track");
@@ -2289,34 +2660,32 @@ int main(int argc, char **argv) {
           }
           ls.vel = 0;
           pthread_mutex_unlock(&mu);
+        } else if (on_music && viz_tap(x, y)) {
         } else {
           char pg[40] = "";
           const char *got = tap_page_locked(x, y, page, pg, sizeof pg);
           if (!strcmp(pg, "back")) snprintf(pg, sizeof pg, "%s", back_page);  // the cog again: close Settings
           if (got && !strncmp(pg, "set:", 4)) {
             pthread_mutex_lock(&mu);
-            if (!strncmp(pg + 4, "font=", 5)) {  // tint the tapped card now; the page in the new font follows
-              static const uint8_t blue[3] = {74, 168, 255};
-              page_t *cp = page_slot(page);
-              for (int i = 0; i < ntaps; i++)
-                if (cp->rgb && !strcmp(taps[i].page, pg) && x >= taps[i].x && x < taps[i].x + taps[i].w && y >= taps[i].y && y < taps[i].y + taps[i].h)
-                  tint(cp, taps[i].x, taps[i].y, taps[i].w, taps[i].h, 18, blue, 110), present();
-            }
             int bright = !strncmp(pg + 4, "bright=", 7);
             if (bright || !strncmp(pg + 4, "saver=", 6) || !strncmp(pg + 4, "slide=", 6)) {  // shown at once, saved after
               if (settings_put(pg + 4)) {
                 page_t *cp = page_slot(page);
                 if (bright) backlight();
                 settings_sync(cp);
-                if (cp->rgb) blit_rgb(cp->rgb, cp->w > LW ? LW : cp->w, cp->h > LH ? LH : cp->h), status_dot(bad), present();
+                if (cp->rgb) blit_rgb(cp->rgb, cp->w > LW ? LW : cp->w, cp->h > LH ? LH : cp->h);
+                if (cp->rgb && on_fonts) fonts_paint(cp, (int)ls.pos);
+                if (cp->rgb) status_dot(bad), present();
                 logf_("shown in %.0f ms", (now_s() - tn) * 1000);
                 settings_save();
               }
-            } else if (settings_set(pg + 4)) {  // every stored page and the radar labels are now stale
-              for (int i = 0; i < npages; i++) pages[i].at = 0, pages[i].retry = 0;
-              rad.at = 0, rad.retry = 0;
-              kick = 1;
-              pthread_cond_signal(&wake);
+            } else if (settings_put(pg + 4)) {  // a look: tint its card now; the page in it follows
+              page_t *cp = page_slot(page);
+              for (int i = 0; i < ntaps; i++)
+                if (cp->rgb && !strcmp(taps[i].page, pg) && x >= taps[i].x && x < taps[i].x + taps[i].w && y >= taps[i].y && y < taps[i].y + taps[i].h)
+                  tint(cp, taps[i].x, taps[i].y, taps[i].w, taps[i].h, corner(18), ACC, 110), present();
+              look_changed();
+              settings_save();
             }
             pthread_mutex_unlock(&mu);
           } else if (!strncmp(pg, "launch:", 7)) {
@@ -2365,6 +2734,11 @@ int main(int argc, char **argv) {
             need = 1, shown_rgen = 0;  // the stored copy goes up at once; a fresh one follows
             if (!strcmp(page, "music") && tn - ls.touched > 15) ls.cur = -2;  // back on Music: show the playing row
             if (!strcmp(page, "logs")) ls.pos = 0, ls.vel = 0, ls.anim = 0, ls.dragging = 0, ls.shown = -1, ls.id[0] = 0;  // newest first; Music re-finds its row after
+            if (!strcmp(page, "settings")) {
+              pthread_mutex_lock(&mu);
+              ls.pos = fonts_home(), ls.vel = 0, ls.anim = 0, ls.dragging = 0, ls.shown = -1, ls.id[0] = 0;
+              pthread_mutex_unlock(&mu);
+            }
           }
         }
       }

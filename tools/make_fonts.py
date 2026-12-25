@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Make the dashboard's selectable fonts: static Regular + Bold, subset to Latin-1.
 
-  make_fonts.py SRC_DIR OUT_DIR
+  make_fonts.py SRC_DIR OUT_DIR [FAMILY ...]
 
 SRC_DIR holds the OFL originals from github.com/google/fonts (variable fonts are
 instanced at wght 400/700) and DejaVuSans{,-Bold}.ttf. Output: OUT_DIR/<Family>-{Regular,Bold}.ttf, small enough
@@ -27,7 +27,13 @@ FAMILIES = {  # family: (source(s), extra axes to pin)
     "Press Start 2P": (("PressStart2P-Regular.ttf",) * 2, {}),
     "UnifrakturMaguntia": (("UnifrakturMaguntia-Book.ttf",) * 2, {}),
     "Monoton": (("Monoton-Regular.ttf",) * 2, {}),
+    "Antonio": ("Antonio[wght].ttf", {}),  # the LCARS skin (lcars.mjs)
+    "Oxanium": ("Oxanium[wght].ttf", {}),  # the TRON skin (tron.mjs)
+    # One weight, and only one file: the Regular. "Share" is a reserved name, so the cut-down copy has its own.
+    "Dash Terminal": (("ShareTechMono-Regular.ttf",), {}),  # the Pip-Boy skin (pipboy.mjs)
+    "Jersey 10": (("Jersey10-Regular.ttf",), {}),  # the Winamp skin (winamp.mjs)
 }
+WEIGHTS = {"Oxanium": (340, 600)}  # not 400 and 700: thin lines for the big digits
 SAMPLE = "7:42 PM Saturday, December 5  Partly cloudy 76 Feels Humidity Wind 11 mph"
 
 def width(font):  # advance of SAMPLE in em
@@ -48,15 +54,19 @@ def name(font, family, style):
     font["OS/2"].fsSelection = (font["OS/2"].fsSelection & ~0b1100001) | (0b100000 if style == "Bold" else 0b1000000)
     font["head"].macStyle = 1 if style == "Bold" else 0
 
-def main(src, out):
+def main(src, out, only=()):
     os.makedirs(out, exist_ok=True)
-    ref = width(TTFont(os.path.join(src, "DejaVuSans-Bold.ttf")))
+    ref = width(TTFont(os.path.join(out if only else src, "DejaVuSans-Bold.ttf")))
     for family, (files, pins) in FAMILIES.items():
+        if only and family not in only:
+            continue
         for i, style in enumerate(("Regular", "Bold")):
+            if isinstance(files, tuple) and i >= len(files):
+                continue
             if isinstance(files, tuple):
                 font = TTFont(os.path.join(src, files[i]))
             else:
-                font = instancer.instantiateVariableFont(TTFont(os.path.join(src, files)), {"wght": 700 if style == "Bold" else 400, **pins})
+                font = instancer.instantiateVariableFont(TTFont(os.path.join(src, files)), {"wght": WEIGHTS.get(family, (400, 700))[i], **pins})
             opts = subset.Options()
             opts.layout_features = ["kern", "liga", "tnum", "lnum"]
             opts.name_IDs = ["*"]
@@ -71,6 +81,6 @@ def main(src, out):
             print(f"{p} {os.path.getsize(p)} bytes, scale {min(1.0, ref / width(font)):.2f}")
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3:
+    if len(sys.argv) < 3:
         sys.exit(__doc__)
-    main(sys.argv[1], sys.argv[2])
+    main(sys.argv[1], sys.argv[2], sys.argv[3:])
