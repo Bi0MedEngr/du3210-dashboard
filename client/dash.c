@@ -582,7 +582,7 @@ static void fonts_layout(const char *p) {
 static char layout_tag[24];  // the X-Layout of the regions in taps (guarded by mu)
 static void load_layout(void) {
   size_t n;
-  char *b = (char *)http_get("/layout.txt?v=10", &n), tag[24];
+  char *b = (char *)http_get("/layout.txt?v=11", &n), tag[24];
   if (!b) return;
   snprintf(tag, sizeof tag, "%s", resp_layout);
   b = realloc(b, n + 1);
@@ -946,7 +946,7 @@ static page_t *page_slot(const char *name) {  // call with mu held
 // highlight follows settings_q here, so a tap shows at once and a page fetched before the tap
 // can't move it back. A button's fill tells whether the picture has it highlighted; if that's
 // wrong it is recolored in place. Colors as in skin.c. Call with mu held.
-static const struct { const char *key, *dflt; int big; double r; } CHOICE[] = {{"set:bright=", "", 0, 16}, {"set:saver=", "5", 1, 20}, {"set:slide=", "15", 1, 20}};
+static const struct { const char *key, *dflt; int big; double r; } CHOICE[] = {{"set:bright=", "", 0, 16}, {"set:saver=", "5", 1, 20}, {"set:slide=", "15", 1, 20}, {"set:glitch=", "60", 0, 16}};
 static int settings_fix(page_t *p, int look) {  // returns how many buttons changed; look: would change
   const skin_t *sk = skin_in(settings_q);  // not the one on screen: this runs in the fetch thread too
   const uint8_t *card = sk->off, *dim = sk->on;
@@ -957,6 +957,7 @@ static int settings_fix(page_t *p, int look) {  // returns how many buttons chan
     for (int k = 0; k < (int)(sizeof CHOICE / sizeof *CHOICE); k++) {
       size_t kl = strlen(CHOICE[k].key);
       if (strncmp(b->page, CHOICE[k].key, kl)) continue;
+      if (!strcmp(CHOICE[k].key, "set:glitch=") && strcmp(sk->font, "cyber")) continue;  // only drawn in that look
       char want_v[12], key[20];
       snprintf(want_v, sizeof want_v, "%s", CHOICE[k].dflt);
       snprintf(key, sizeof key, "&%s", CHOICE[k].key + 4);
@@ -2049,6 +2050,7 @@ static int bad;  // the page on screen could not be fetched
 static int saver_on;  // the screensaver is up (guarded by mu)
 #include "sleep.c"
 #include "saver.c"
+#include "glitch.c"
 
 // Games (Settings > Games): SD dash/games/NAME.sh starts a game that takes over the screen
 // and grabs the touch panel (games/common/pad.c); the dashboard waits, then redraws.
@@ -2530,9 +2532,11 @@ int main(int argc, char **argv) {
     int scene = on_space && p->rgb && !need && !splash;
     if (on_music && p->rgb && !splash && !need) viz_look(p, t);
     else if (!on_music && vz.px) viz_off();
+    int gl = glitch_in(settings_q), gl_ok = p->rgb && !need && !splash && !on_wifi && !moving && !ts.down;
     pthread_mutex_unlock(&mu);
     if (scene) space_frame();
     if (on_music) viz_show();
+    if (glitch_due(gl, t) && gl_ok) glitch_run();
 
     sd_check(sd);
     int wait_ms = splash ? (spl_drew ? 0 : 4) : on_wifi ? 80 : moving ? 16 : (on_music && lst.np_playing) || (on_launch && (lp.state || dg.armed)) ? 50 : 1000;
@@ -2667,8 +2671,9 @@ int main(int argc, char **argv) {
           if (!strcmp(pg, "back")) snprintf(pg, sizeof pg, "%s", back_page);  // the cog again: close Settings
           if (got && !strncmp(pg, "set:", 4)) {
             pthread_mutex_lock(&mu);
-            int bright = !strncmp(pg + 4, "bright=", 7);
-            if (bright || !strncmp(pg + 4, "saver=", 6) || !strncmp(pg + 4, "slide=", 6)) {  // shown at once, saved after
+            int bright = !strncmp(pg + 4, "bright=", 7), glitch = !strncmp(pg + 4, "glitch=", 7);
+            if (glitch && strcmp(skin_in(settings_q)->font, "cyber")) {  // that spot is empty in the other looks
+            } else if (glitch || bright || !strncmp(pg + 4, "saver=", 6) || !strncmp(pg + 4, "slide=", 6)) {  // shown at once, saved after
               if (settings_put(pg + 4)) {
                 page_t *cp = page_slot(page);
                 if (bright) backlight();
@@ -2679,6 +2684,7 @@ int main(int argc, char **argv) {
                 logf_("shown in %.0f ms", (now_s() - tn) * 1000);
                 settings_save();
               }
+              if (glitch && (gl_every = glitch_in(settings_q))) gl_next = 0;  // one at once, to see it
             } else if (settings_put(pg + 4)) {  // a look: tint its card now; the page in it follows
               page_t *cp = page_slot(page);
               for (int i = 0; i < ntaps; i++)

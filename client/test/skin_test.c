@@ -127,6 +127,7 @@ int main(int argc, char **argv) {
     sync_case(F[i], "photos", "slide", "15", "300");
     char q[32];
     snprintf(q, sizeof q, "&skin=%s", F[i]);
+    if (!strcmp(F[i], "cyber")) sync_case(F[i], "settings", "glitch", "60", "0"), lit_case(F[i], "settings", "glitch", "15", "300");
     if (skin_in(q)->glow) lit_case(F[i], "settings", "bright", "70", "0"), lit_case(F[i], "photos", "saver", "5", "15");
   }
   if (only >= 0) return printf(fails ? "%d FAILED\n" : "all ok\n", fails), fails != 0;

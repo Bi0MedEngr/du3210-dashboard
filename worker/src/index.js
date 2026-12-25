@@ -502,6 +502,7 @@ export default {
     if (page === "settings" && data.looksTab) data.lookPics = lookPics ||= Object.fromEntries(Object.entries({ standard: standardPic, lcars: lcarsPic, tron: tronPic, pipboy: pipboyPic, winamp: winampPic, win31: win31Pic, cyber: cyberPic }).map(([id, png]) => [id, `data:image/png;base64,${b64(new Uint8Array(png))}`]));
     data.saver = url.searchParams.get("saver");
     data.slide = url.searchParams.get("slide");
+    data.glitch = url.searchParams.get("glitch");
     if (page === "music") {
       data.listMode = listMode, data.playlistsOk = playlistsOk, data.clientProgress = url.searchParams.get("np") === "1", data.vizDraws = vizDraws;
       data.music = music;

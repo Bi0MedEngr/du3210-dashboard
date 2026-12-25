@@ -570,7 +570,21 @@ function pageLooks(d) {
       ${on ? tick(x + w - 19, y + 19, C.accent, C.bg0) : ""}`;
   }).join("");
   return `<g font-family="${uiFont()}">${head(COLS.looksX, "LOOK", "")}${head(COLS.fontsX, "FONT", cur === "standard" ? "" : "for the Standard look")}${cards}
-    ${rrect(COLS.fontsX, COLS.y, COLS.fontsW, COLS.h, 18, `fill="${C.card}" stroke="${C.cardEdge}" stroke-width="1.5"`)}</g>` + brightnessRow(d.bright);
+    ${rrect(COLS.fontsX, COLS.y, COLS.fontsW, COLS.h, 18, `fill="${C.card}" stroke="${C.cardEdge}" stroke-width="1.5"`)}${cur === "cyber" && LOOKS.length % 2 ? glitchRow(d) : ""}</g>` + brightnessRow(d.bright);
+}
+// How often the picture glitches, in the free place beside the last look: only in Cyberpunk, and drawn by
+// the mirror (client glitch.c). "set:glitch=SEC", the average time between two.
+export const GLITCH = [{ v: 0, name: "Off" }, { v: 300, name: "5 min" }, { v: 60, name: "1 min" }, { v: 15, name: "15 sec" }];
+export function glitchButtons() {
+  const last = lookCards().at(-1), x0 = COLS.looksX + Math.floor((COLS.looksW - 10) / 2) + 10 + 106, gap = 8, w = Math.floor((COLS.looksX + COLS.looksW - x0 - gap * (GLITCH.length - 1)) / GLITCH.length), h = 60;
+  return GLITCH.map((b, i) => ({ ...b, x: x0 + i * (w + gap), y: Math.round(last.y + (last.h - h) / 2), w, h }));
+}
+function glitchRow(d) {
+  const B = glitchButtons(), x = B[0].x - 100, cur = d.glitch ?? "60";
+  return `<text x="${x}" y="${B[0].y + 27}" font-size="21" font-weight="700" fill="${C.sub}" letter-spacing="1">GLITCH</text><text x="${x}" y="${B[0].y + 48}" font-size="15" fill="${C.faint}">about every</text>` + B.map((b) => {
+    const look = choice(String(b.v) === cur);
+    return `${choiceBox(b, 16, look)}<text x="${b.x + b.w / 2}" y="${b.y + b.h / 2 + 7}" text-anchor="middle" font-size="20" font-weight="700" fill="${look.text}">${b.name}</text>`;
+  }).join("");
 }
 // The small pictures: the Weather page in that look. The Worker has them ready made (d.lookPics,
 // tools/look_pictures.mjs): seven more pages to draw is too much for one request. Without them the
@@ -918,7 +932,7 @@ export function tapTargets(v = 1) {
     // v7: the Wi-Fi tab (the device draws that page).
     // v8: the Games tab and its cards ("game:ID", the device runs the game).
     // v9: the Photos tab (the screensaver) and "saver:start".
-    // v10: Display has looks and a font list.
+    // v10: Display has looks and a font list. v11: the glitch buttons.
     const sp = v >= 9 ? ["settings", "logs", "wifi", "games", "photos"] : v >= 8 ? ["settings", "logs", "wifi", "games"] : v >= 7 ? ["settings", "logs", "wifi"] : ["settings", "logs"];
     if (v >= 6) sp.forEach((on) => rows.push([W - 100, 0, 100, 100, "back", on]));
     rows.push([W - 100, 0, 100, 100, "settings"]);
@@ -934,6 +948,7 @@ export function tapTargets(v = 1) {
       const L = FONTLIST;
       lookCards().forEach((c) => rows.push([c.x, c.y, c.w, c.h, `set:skin=${c.look.id}`, "settings"]));
       rows.push(["!", "fonts", L.x, L.y, L.w, L.h, L.rowh, ...L.ids]);
+      if (v >= 11 && LOOKS.length % 2) glitchButtons().forEach((b) => rows.push([b.x, b.y, b.w, b.h, `set:glitch=${b.v}`, "settings"]));  // counts in Cyberpunk only
     } else settingsCards().forEach((c) => rows.push([c.x, c.y, c.w, c.h, `set:font=${c.font.id}`, "settings"]));
     if (v >= 4) {  // v4: brightness and the list header (older clients would take them for pages)
       brightButtons().forEach((b) => rows.push([b.x, b.y, b.w, b.h, `set:bright=${b.pct}`, "settings"]));
